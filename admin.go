@@ -231,8 +231,7 @@ func (a *Admin) analysis(w http.ResponseWriter, _ *http.Request) {
 	jsonOK(w, a.logger.AnalyzeToday(bl, cfg.SuspTokenIPs, cfg.SuspIPTokens))
 }
 
-// risky 风险Token：时间窗内拉取IP城市变化达阈。外部程序轮询后自行重置 token；
-// 已重置的旧 token 在窗口滑出前仍会出现，调用方按“token 已不存在则跳过”处理即可幂等。
+// risky 风险Token：时间窗内拉取IP涉及的不同城市数达阈。外部程序轮询后自行重置 token 并调 /api/risky/ack。
 func (a *Admin) risky(w http.ResponseWriter, _ *http.Request) {
 	cfg := a.store.Config()
 	bl := map[string]bool{}
@@ -244,7 +243,7 @@ func (a *Admin) risky(w http.ResponseWriter, _ *http.Request) {
 		toks = []RiskyToken{}
 	}
 	jsonOK(w, map[string]any{
-		"window_min": cfg.RiskWindowMin, "min_changes": cfg.RiskCityChanges,
+		"window_min": cfg.RiskWindowMin, "min_cities": cfg.RiskCityChanges,
 		"geo_loaded": a.geo.Loaded(), "generated_at": time.Now(), "tokens": toks,
 	})
 }

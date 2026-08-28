@@ -41,7 +41,7 @@ type Config struct {
 	GeoCNURL        string   `json:"geo_cn_url"`        // GeoCN 中国城市库下载地址（mmdb）
 	GeoDBURL        string   `json:"geo_db_url"`        // GeoIP 城市库下载地址（mmdb）
 	RiskWindowMin   int      `json:"risk_window_min"`   // 风险检测时间窗（分钟）
-	RiskCityChanges int      `json:"risk_city_changes"` // 窗口内城市变化次数阈值
+	RiskCityChanges int      `json:"risk_city_changes"` // 窗口内不同城市数阈值（键名保留旧名以免配置迁移）
 	LogRetainDays   int      `json:"log_retain_days"`   // 日志保留天数，过期整天文件自动删除
 	CertDomain      string   `json:"cert_domain"`
 	ASNURLTemplate  string   `json:"asn_url_template"`

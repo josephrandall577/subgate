@@ -78,14 +78,14 @@ Authorization: Bearer <api_key>
 
 ### GET /api/risky
 
-风险 Token 列表：时间窗内拉取 IP 所属**城市**发生变化次数 ≥ 阈值的 token。
+风险 Token 列表：时间窗内拉取 IP 涉及的**不同城市数** ≥ 阈值的 token。
 
 **判定逻辑**
 
 1. 扫描最近 `risk_window_min` 分钟的访问日志（含被拦截请求），按 token 聚合。
 2. 每个请求的 IP 经 GeoIP 双库（GeoCN 中国大陆优先 → GeoLite2 全球兜底）解析为城市串。
 3. 城市**未知**的请求不参与计数（内网 IP、库未命中、仅国家/省级精度），避免误报。
-4. 相邻两次已知城市不同记 1 次变化；变化次数 ≥ `risk_city_changes` 判为风险。
+4. 窗口内涉及的**不同城市数** ≥ `risk_city_changes` 判为风险。判定依据是城市集合大小，**不是切换次数**：同一用户双设备（家宽在 A 市、手机流量归属 B 市）交替拉取会产生 A→B→A→B 无穷切换，但城市数永远是 2，不会误报；真实共享/倒卖的特征是城市集合大（默认 ≥3）。
 5. **Token 黑名单中的 token 被排除**（这是 ack 机制的基础，见下）。
 
 无常驻状态：每次调用实时扫日志计算，重启不丢、改阈值立即生效。
@@ -101,14 +101,15 @@ curl -H "Authorization: Bearer <api_key>" http://127.0.0.1:18081/{P}/api/risky
 ```json
 {
   "window_min": 1440,
-  "min_changes": 3,
+  "min_cities": 3,
   "geo_loaded": true,
   "generated_at": "2025-01-15T12:00:00.000000+08:00",
   "tokens": [
     {
       "token": "b67c0722c6530ed44043a106e19868d1",
-      "changes": 4,
-      "cities": ["广东省 深圳市", "河南省 郑州市", "广东省 深圳市", "上海市", "浙江省 杭州市"],
+      "city_count": 4,
+      "changes": 17,
+      "cities": ["广东省 深圳市", "河南省 郑州市", "上海市", "浙江省 杭州市"],
       "ips": 5,
       "reqs": 132,
       "first_ts": "2025-01-14T13:02:11.000000+08:00",
@@ -121,18 +122,19 @@ curl -H "Authorization: Bearer <api_key>" http://127.0.0.1:18081/{P}/api/risky
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `window_min` | int | 当前生效的时间窗（分钟），设置页可改，默认 1440 |
-| `min_changes` | int | 当前生效的变化阈值，默认 3 |
+| `min_cities` | int | 当前生效的城市数阈值，默认 3（对应配置键 `risk_city_changes`，键名保留旧名） |
 | `geo_loaded` | bool | 至少一个 GeoIP 库已加载。`false` 时检测处于失明状态，`tokens` 恒为空——先到设置页更新库 |
 | `generated_at` | time | 本次计算时刻 |
-| `tokens` | array | 按 `changes` 降序、token 升序；无风险时为 `[]`（不是 null） |
+| `tokens` | array | 按 `city_count` 降序、token 升序；无风险时为 `[]`（不是 null） |
 | `tokens[].token` | string | 订阅 token 原文 |
-| `tokens[].changes` | int | 窗口内城市变化总次数（精确值，不受轨迹截断影响） |
-| `tokens[].cities` | array | 城市变化轨迹（连续去重，**最多保留前 30 段**，超出仅计数不记录） |
+| `tokens[].city_count` | int | 窗口内涉及的不同城市数（**判定依据**，精确值） |
+| `tokens[].changes` | int | 相邻城市切换次数（仅参考，不参与判定：双设备两地交替会刷高此值） |
+| `tokens[].cities` | array | 涉及城市，按首次出现顺序去重，**最多前 30 个**（`city_count` 不受截断影响） |
 | `tokens[].ips` | int | 窗口内独立 IP 数 |
 | `tokens[].reqs` | int | 窗口内请求总数 |
 | `tokens[].first_ts` / `last_ts` | time | 窗口内该 token 首末次请求时间 |
 
-**城市串格式**（同时是变化比较的键）：
+**城市串格式**（同时是城市去重比较的键）：
 
 | 来源 | 示例 |
 |---|---|
@@ -202,7 +204,7 @@ def poll():
 
 - 轮询间隔任意（分钟级即可），无需 ≤ 时间窗——ack 后不依赖窗口滑出。
 - 面板侧"token 已不存在"应视为处理成功并照常 ack（可能是用户自己已换 token）。
-- 阈值调优：误报多 → 调大 `risk_city_changes` 或调小 `risk_window_min`；漏报多反之。同城多运营商切换不产生变化（城市相同），跨城通勤用户是主要误报源。
+- 阈值调优：`risk_city_changes`（城市数阈值）默认 3 已天然免疫“双设备两地交替”误报（城市数恒为 2）；若运营商 NAT 池在省内多城漂移导致误报，调到 4～5 或缩短 `risk_window_min`；长途旅行用户一天内可能真实经过 3 城，可结合 `ips`/`reqs`/`cities` 人工复核后再重置。
 
 ---
 
@@ -387,6 +389,8 @@ def poll():
   "panel_path": "xxxxxxxxxxxxxxxx"
 }
 ```
+
+注：`risk_city_changes` 语义为“窗口内不同城市数阈值”，键名保留旧名以免配置迁移。
 
 #### POST /api/settings
 

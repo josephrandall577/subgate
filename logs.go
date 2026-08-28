@@ -344,18 +344,20 @@ func (l *Logger) AnalyzeToday(tokenBL map[string]bool, tokenIPThresh, ipTokenThr
 }
 
 type RiskyToken struct {
-	Token   string    `json:"token"`
-	Changes int       `json:"changes"`
-	Cities  []string  `json:"cities"` // 城市变化轨迹（连续去重，最多30段）
-	IPs     int       `json:"ips"`
-	Reqs    int       `json:"reqs"`
-	FirstTS time.Time `json:"first_ts"`
-	LastTS  time.Time `json:"last_ts"`
+	Token     string    `json:"token"`
+	CityCount int       `json:"city_count"` // 窗口内不同城市数（判定依据）
+	Changes   int       `json:"changes"`    // 相邻变化次数（仅参考：双设备交替会刷高此值）
+	Cities    []string  `json:"cities"`     // 涉及城市（按首次出现顺序去重，最多30个）
+	IPs       int       `json:"ips"`
+	Reqs      int       `json:"reqs"`
+	FirstTS   time.Time `json:"first_ts"`
+	LastTS    time.Time `json:"last_ts"`
 }
 
-// RiskyTokens 扫描时间窗内日志：token 拉取 IP 的城市序列相邻变化 ≥ minChanges 判为风险。
-// 城市未知（内网/库未命中）不计变化，避免误报；exclude（Token黑名单）跳过。零常驻状态，重启不丢。
-func (l *Logger) RiskyTokens(lookup func(ip string) string, window time.Duration, minChanges int, exclude map[string]bool) []RiskyToken {
+// RiskyTokens 扫描时间窗内日志：token 拉取 IP 涉及的不同城市数 ≥ minCities 判为风险。
+// 不用“相邻变化次数”做判定：同一用户双设备（家宽+手机流量归属地不同）交替拉取会把变化次数刷到无穷大，
+// 而真实共享/倒卖的特征是城市集合大。城市未知（内网/库未命中）不计；exclude（Token黑名单）跳过。零常驻状态。
+func (l *Logger) RiskyTokens(lookup func(ip string) string, window time.Duration, minCities int, exclude map[string]bool) []RiskyToken {
 	cutoff := time.Now().Add(-window)
 	cutDay := cutoff.Format(dayFmt)
 	var files []string
@@ -367,9 +369,10 @@ func (l *Logger) RiskyTokens(lookup func(ip string) string, window time.Duration
 	}
 	cityOf := map[string]string{} // IP→城市查询缓存
 	type acc struct {
-		r    RiskyToken
-		ips  map[string]bool
-		last string
+		r      RiskyToken
+		ips    map[string]bool
+		cities map[string]bool
+		last   string
 	}
 	m := map[string]*acc{}
 	forEachEntry(files, func(e LogEntry) {
@@ -378,7 +381,7 @@ func (l *Logger) RiskyTokens(lookup func(ip string) string, window time.Duration
 		}
 		a := m[e.Token]
 		if a == nil {
-			a = &acc{ips: map[string]bool{}}
+			a = &acc{ips: map[string]bool{}, cities: map[string]bool{}}
 			a.r.Token, a.r.FirstTS = e.Token, e.TS
 			m[e.Token] = a
 		}
@@ -396,21 +399,25 @@ func (l *Logger) RiskyTokens(lookup func(ip string) string, window time.Duration
 		if a.last != "" && city != a.last {
 			a.r.Changes++
 		}
-		if city != a.last && len(a.r.Cities) < 30 {
-			a.r.Cities = append(a.r.Cities, city)
-		}
 		a.last = city
+		if !a.cities[city] {
+			a.cities[city] = true
+			if len(a.r.Cities) < 30 {
+				a.r.Cities = append(a.r.Cities, city)
+			}
+		}
 	})
 	var out []RiskyToken
 	for _, a := range m {
-		if a.r.Changes >= minChanges {
+		if len(a.cities) >= minCities {
+			a.r.CityCount = len(a.cities)
 			a.r.IPs = len(a.ips)
 			out = append(out, a.r)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].Changes != out[j].Changes {
-			return out[i].Changes > out[j].Changes
+		if out[i].CityCount != out[j].CityCount {
+			return out[i].CityCount > out[j].CityCount
 		}
 		return out[i].Token < out[j].Token
 	})

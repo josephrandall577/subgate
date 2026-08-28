@@ -729,15 +729,16 @@
             </div>
             <div class="card">
               <h3>
-                风险Token（城市漂移）
+                风险Token（多城市拉取）
                 <span class="hint" id="riskHint"></span>
               </h3>
               <table>
                 <thead>
                   <tr>
                     <th>Token</th>
-                    <th style="text-align: right">变化</th>
-                    <th>城市轨迹</th>
+                    <th style="text-align: right">城市数</th>
+                    <th style="text-align: right">切换</th>
+                    <th>涉及城市</th>
                     <th style="text-align: right">IP数</th>
                     <th style="text-align: right">请求数</th>
                     <th>最近</th>
@@ -996,7 +997,8 @@
               ><input id="s_rwin" type="number" min="1" />
             </div>
             <div class="kv">
-              <span>风险城市变化阈值（次≥）</span
+              <span>风险城市数阈值（个≥）
+                <span class="hint">窗口内涉及不同城市数</span></span
               ><input id="s_rchg" type="number" min="1" />
             </div>
             <div class="kv">
@@ -1451,7 +1453,7 @@
         );
         const rk = await api("risky");
         $("#riskHint").textContent =
-          `${rk.window_min}分钟内城市变化≥${rk.min_changes}次` +
+          `${rk.window_min}分钟内涉及城市≥${rk.min_cities}个` +
           (rk.geo_loaded ? "" : "；GeoIP库未加载，请到设置页更新");
         fillT(
           "#aRisk",
@@ -1460,11 +1462,12 @@
               "tr",
               null,
               h("td", null, tokSpan(x.token)),
+              numTd(x.city_count),
               numTd(x.changes),
               h(
                 "td",
-                { class: "dim", title: (x.cities || []).join(" → ") },
-                (x.cities || []).join(" → "),
+                { class: "dim", title: (x.cities || []).join(" / ") },
+                (x.cities || []).join(" / "),
               ),
               numTd(x.ips),
               numTd(x.reqs),
@@ -1480,7 +1483,7 @@
               ),
             ),
           ),
-          7,
+          8,
         );
       }
       $("#aRefresh").onclick = loadAnalysis;

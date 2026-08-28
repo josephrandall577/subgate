@@ -234,31 +234,37 @@ func TestRiskyTokens(t *testing.T) {
 		l.Write(&LogEntry{TS: now.Add(-time.Duration(minAgo) * time.Minute), IP: ip, Token: tok})
 	}
 	lookup := func(ip string) string {
-		return map[string]string{"1.1.1.1": "中国 广东 深圳", "2.2.2.2": "中国 北京"}[ip]
+		return map[string]string{"1.1.1.1": "中国 广东 深圳", "2.2.2.2": "中国 北京", "3.3.3.3": "中国 浙江 杭州"}[ip]
 	}
-	// tokA：深圳→北京→深圳 = 2次变化；tokB：深圳→未知(不计)→深圳 = 0；tokC：变化在窗口外
+	// tokA：深圳/北京/杭州 3城；tokB：深圳+未知 1城；tokC：多城但在窗口外；
+	// tokD：双城高频交替（双设备误报模式）——城市数2，不得判风险
 	add(50, "tokenAtokenAtokenA", "1.1.1.1")
 	add(40, "tokenAtokenAtokenA", "2.2.2.2")
-	add(30, "tokenAtokenAtokenA", "1.1.1.1")
+	add(30, "tokenAtokenAtokenA", "3.3.3.3")
 	add(45, "tokenBtokenBtokenB", "1.1.1.1")
 	add(35, "tokenBtokenBtokenB", "9.9.9.9")
 	add(25, "tokenBtokenBtokenB", "1.1.1.1")
 	add(600, "tokenCtokenCtokenC", "1.1.1.1")
 	add(590, "tokenCtokenCtokenC", "2.2.2.2")
+	add(580, "tokenCtokenCtokenC", "3.3.3.3")
+	for i := 0; i < 15; i++ { // 广安↔成都式乒乓
+		add(55-i*3, "tokenDtokenDtokenD", "1.1.1.1")
+		add(54-i*3, "tokenDtokenDtokenD", "2.2.2.2")
+	}
 	l.Close()
 
-	out := l.RiskyTokens(lookup, time.Hour, 2, nil)
+	out := l.RiskyTokens(lookup, time.Hour, 3, nil)
 	if len(out) != 1 || out[0].Token != "tokenAtokenAtokenA" {
-		t.Fatalf("应仅 tokenA 风险: %+v", out)
+		t.Fatalf("应仅 tokenA 风险（双城交替的 tokenD 不算）: %+v", out)
 	}
 	r := out[0]
-	if r.Changes != 2 || r.IPs != 2 || r.Reqs != 3 || len(r.Cities) != 3 {
+	if r.CityCount != 3 || r.Changes != 2 || r.IPs != 3 || r.Reqs != 3 || len(r.Cities) != 3 {
 		t.Fatalf("tokenA 统计错误: %+v", r)
 	}
-	if got := l.RiskyTokens(lookup, time.Hour, 3, nil); len(got) != 0 {
-		t.Fatalf("阈值3应无风险: %+v", got)
+	if got := l.RiskyTokens(lookup, time.Hour, 4, nil); len(got) != 0 {
+		t.Fatalf("阈值4应无风险: %+v", got)
 	}
-	if got := l.RiskyTokens(lookup, time.Hour, 2, map[string]bool{"tokenAtokenAtokenA": true}); len(got) != 0 {
+	if got := l.RiskyTokens(lookup, time.Hour, 3, map[string]bool{"tokenAtokenAtokenA": true}); len(got) != 0 {
 		t.Fatalf("黑名单排除后应为空: %+v", got)
 	}
 }
