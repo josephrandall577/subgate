@@ -998,7 +998,7 @@
             </div>
             <div class="kv">
               <span>风险城市数阈值（个≥）
-                <span class="hint">窗口内涉及不同城市数</span></span
+                <span class="hint">窗口内涉及境内城市数，境外不计</span></span
               ><input id="s_rchg" type="number" min="1" />
             </div>
             <div class="kv">
@@ -1453,7 +1453,7 @@
         );
         const rk = await api("risky");
         $("#riskHint").textContent =
-          `${rk.window_min}分钟内涉及城市≥${rk.min_cities}个` +
+          `${rk.window_min}分钟内涉及境内城市≥${rk.min_cities}个（境外/港澳台=代理出口，不计）` +
           (rk.geo_loaded ? "" : "；GeoIP库未加载，请到设置页更新");
         fillT(
           "#aRisk",

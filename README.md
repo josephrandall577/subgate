@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/josephrandall577/subgate/main/deplo
 
 完整接口参考见 [API.md](API.md)（含全部后台 API）。
 
-判定：时间窗内某 token 拉取 IP 涉及的**不同城市数** ≥ 阈值（城市未知不计，避免误报；Token黑名单排除；不用切换次数——双设备两地交替拉取不会误报）。窗口/阈值/库地址均在设置页可改。基于日志扫描实时计算，无额外状态，重启不丢。
+判定：时间窗内某 token 拉取 IP 涉及的**境内不同城市数** ≥ 阈值（境外/港澳台为代理出口不计，城市未知不计；Token黑名单排除；不用切换次数——双设备两地交替拉取不会误报）。窗口/阈值/库地址均在设置页可改。基于日志扫描实时计算，无额外状态，重启不丢。
 
 ```bash
 curl -H "Authorization: Bearer <api_key>" https://后台地址/<后台路径>/api/risky

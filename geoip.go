@@ -46,36 +46,41 @@ func NewGeoIP(cnPath, cityPath string) *GeoIP {
 	return g
 }
 
-// Lookup 返回城市级定位串（如 "浙江省 杭州市"）。
-// 无城市级数据（内网 IP、库未命中、仅国家/省级）返回空串——风险检测跳过未知，避免误报。
+// Lookup 返回城市级定位串（如 "浙江省 杭州市"），境内境外都报（日志标注用）。
+// 无城市级数据（内网 IP、库未命中、仅国家/省级）返回空串。
 func (g *GeoIP) Lookup(a netip.Addr) string {
+	c, _ := g.lookup(a)
+	return c
+}
+
+func (g *GeoIP) lookup(a netip.Addr) (city string, mainland bool) {
 	if !a.IsValid() || a.IsLoopback() || a.IsPrivate() {
-		return ""
+		return "", false
 	}
-	if s := lookupIn(g.cn.rd.Load(), a); s != "" {
-		return s
+	if c, m := lookupIn(g.cn.rd.Load(), a); c != "" {
+		return c, m
 	}
 	return lookupIn(g.city.rd.Load(), a)
 }
 
-func lookupIn(rd *maxminddb.Reader, a netip.Addr) string {
+func lookupIn(rd *maxminddb.Reader, a netip.Addr) (string, bool) {
 	if rd == nil {
-		return ""
+		return "", false
 	}
 	res := rd.Lookup(a)
 	if !res.Found() {
-		return ""
+		return "", false
 	}
-	// 结构1：GeoCN v26+，行政区划代码（数值或字符串）
+	// 结构1：GeoCN v26+，行政区划代码（数值或字符串）；该库仅收录中国大陆 IP
 	var dc struct {
 		Code any `maxminddb:"division_code"`
 	}
 	if res.Decode(&dc) == nil && dc.Code != nil {
 		if s := cnDivision(fmt.Sprint(dc.Code)); s != "" {
-			return s
+			return s, true
 		}
 	}
-	// 结构2：GeoLite2-City，city/subdivisions/country 对象
+	// 结构2：GeoLite2-City，city/subdivisions/country 对象；大陆判定看国家码 CN（港澳台为 HK/MO/TW）
 	pick := func(m map[string]string) string {
 		if v := m["zh-CN"]; v != "" {
 			return v
@@ -84,6 +89,7 @@ func lookupIn(rd *maxminddb.Reader, a netip.Addr) string {
 	}
 	var g2 struct {
 		Country struct {
+			ISO   string            `maxminddb:"iso_code"`
 			Names map[string]string `maxminddb:"names"`
 		} `maxminddb:"country"`
 		Subs []struct {
@@ -105,17 +111,17 @@ func lookupIn(rd *maxminddb.Reader, a netip.Addr) string {
 				out = append(out, p)
 			}
 		}
-		return strings.Join(out, " ")
+		return strings.Join(out, " "), g2.Country.ISO == "CN"
 	}
-	// 结构3：旧版 GeoCN 等社区库，扁平字符串字段；类型不符时 Decode 出错落到这里
+	// 结构3：旧版 GeoCN 等社区库（仅中国），扁平字符串字段；类型不符时 Decode 出错落到这里
 	var flat struct {
 		Province string `maxminddb:"province"`
 		City     string `maxminddb:"city"`
 	}
 	if res.Decode(&flat) == nil && flat.City != "" {
-		return strings.TrimSpace(flat.Province + " " + flat.City)
+		return strings.TrimSpace(flat.Province + " " + flat.City), true
 	}
-	return ""
+	return "", false
 }
 
 // cnDivision 行政区划代码 → "省 市"。省级码（无城市信息）返回空；直辖市归并到市（避免 3100xx/3101xx 视为不同城市）。
@@ -146,6 +152,20 @@ func (g *GeoIP) LookupIP(ip string) string {
 		return ""
 	}
 	return g.Lookup(a.Unmap())
+}
+
+// LookupCNIP 仅中国大陆 IP 返回城市，其余（境外/港澳台/未知）返空。风险检测专用：
+// 客户端常经代理隧道更新订阅，来源是机场境外出口节点，不代表人的位置，计入会误报。
+// 大陆判定：GeoCN 命中（该库仅大陆）或 GeoLite2 国家码 CN。
+func (g *GeoIP) LookupCNIP(ip string) string {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ""
+	}
+	if c, mainland := g.lookup(a.Unmap()); mainland {
+		return c
+	}
+	return ""
 }
 
 var geoHTTP = &http.Client{Timeout: 10 * time.Minute}

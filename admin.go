@@ -238,7 +238,7 @@ func (a *Admin) risky(w http.ResponseWriter, _ *http.Request) {
 	for _, e := range cfg.TokenBlacklist {
 		bl[e.Value] = true
 	}
-	toks := a.logger.RiskyTokens(a.geo.LookupIP, time.Duration(cfg.RiskWindowMin)*time.Minute, cfg.RiskCityChanges, bl)
+	toks := a.logger.RiskyTokens(a.geo.LookupCNIP, time.Duration(cfg.RiskWindowMin)*time.Minute, cfg.RiskCityChanges, bl) // 仅境内城市参与判定
 	if toks == nil {
 		toks = []RiskyToken{}
 	}
