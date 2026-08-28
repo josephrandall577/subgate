@@ -61,7 +61,7 @@
 Authorization: Bearer <api_key>
 ```
 
-- `api_key`：48 位 hex，首次启动自动生成，存 `data/secrets.json`，设置页可查看/复制。旧版本升级后首次启动自动补生成。
+- `api_key`：48 位 hex，首次启动自动生成，存 `data/secrets.json`，后台“审计”页可查看/复制。旧版本升级后首次启动自动补生成。
 - **仅** `GET /api/risky` 与 `POST /api/risky/ack` 接受此通道；其余接口对 Bearer 一律 401。
 - Key 与管理员密码同级机密；更换方式：改 `data/secrets.json` 的 `api_key` 字段后重启。
 
@@ -121,9 +121,9 @@ curl -H "Authorization: Bearer <api_key>" http://127.0.0.1:18081/{P}/api/risky
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `window_min` | int | 当前生效的时间窗（分钟），设置页可改，默认 1440 |
+| `window_min` | int | 当前生效的时间窗（分钟），审计页可改，默认 1440 |
 | `min_cities` | int | 当前生效的城市数阈值，默认 3（对应配置键 `risk_city_changes`，键名保留旧名） |
-| `geo_loaded` | bool | 至少一个 GeoIP 库已加载。`false` 时检测处于失明状态，`tokens` 恒为空——先到设置页更新库 |
+| `geo_loaded` | bool | 至少一个 GeoIP 库已加载。`false` 时检测处于失明状态，`tokens` 恒为空——先到审计页更新库 |
 | `generated_at` | time | 本次计算时刻 |
 | `tokens` | array | 按 `city_count` 降序、token 升序；无风险时为 `[]`（不是 null） |
 | `tokens[].token` | string | 订阅 token 原文 |

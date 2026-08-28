@@ -562,6 +562,7 @@
         <nav id="nav">
           <button data-view="logs" class="on">日志</button>
           <button data-view="analysis">分析</button>
+          <button data-view="audit">审计</button>
           <button data-view="ip">IP名单</button>
           <button data-view="ua">UA规则</button>
           <button data-view="token">Token黑名单</button>
@@ -700,6 +701,47 @@
               </table>
             </div>
             <div class="card">
+              <h3>可疑UA（被拦截请求中高频）</h3>
+              <table>
+                <thead>
+                  <tr>
+                    <th>UA</th>
+                    <th class="barcell"></th>
+                    <th style="text-align: right">次数</th>
+                  </tr>
+                </thead>
+                <tbody id="aSuspUA"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section id="v-audit" class="hidden">
+          <div class="card">
+            <h3 style="display: flex; align-items: center; gap: 12px">
+              风险Token（多城市拉取）
+              <span class="hint" id="riskHint"></span>
+              <span style="flex: 1"></span>
+              <button class="mini" id="auRefresh">刷新</button>
+            </h3>
+            <table>
+              <thead>
+                <tr>
+                  <th>Token</th>
+                  <th style="text-align: right">城市数</th>
+                  <th style="text-align: right">切换</th>
+                  <th>涉及城市</th>
+                  <th style="text-align: right">IP数</th>
+                  <th style="text-align: right">请求数</th>
+                  <th>最近</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="aRisk"></tbody>
+            </table>
+          </div>
+          <div class="grid2">
+            <div class="card">
               <h3>可疑Token（多IP拉取，疑似泄露）</h3>
               <table>
                 <thead>
@@ -727,27 +769,67 @@
                 <tbody id="aSuspIP"></tbody>
               </table>
             </div>
-            <div class="card">
-              <h3>
-                风险Token（多城市拉取）
-                <span class="hint" id="riskHint"></span>
-              </h3>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Token</th>
-                    <th style="text-align: right">城市数</th>
-                    <th style="text-align: right">切换</th>
-                    <th>涉及城市</th>
-                    <th style="text-align: right">IP数</th>
-                    <th style="text-align: right">请求数</th>
-                    <th>最近</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody id="aRisk"></tbody>
-              </table>
+          </div>
+          <div class="card">
+            <h3>
+              审计设置
+              <span class="hint">保存立即生效，与“设置”页互不影响</span>
+            </h3>
+            <div class="kv">
+              <span>可疑Token阈值（IP数≥）</span
+              ><input id="s_stok" type="number" min="1" />
             </div>
+            <div class="kv">
+              <span>可疑IP阈值（Token数≥）</span
+              ><input id="s_sip" type="number" min="1" />
+            </div>
+            <div class="kv">
+              <span>风险窗口（分钟）<span class="hint">城市漂移检测</span></span
+              ><input id="s_rwin" type="number" min="1" />
+            </div>
+            <div class="kv">
+              <span
+                >风险城市数阈值（个≥）
+                <span class="hint">窗口内涉及境内城市数，境外不计</span></span
+              ><input id="s_rchg" type="number" min="1" />
+            </div>
+            <div class="kv">
+              <span>GeoCN库地址 <span class="hint">中国城市，优先查</span></span
+              ><input id="s_geocn" />
+            </div>
+            <div class="kv">
+              <span>GeoIP全球库地址 <span class="hint">境外兑底</span></span
+              ><input id="s_geourl" />
+            </div>
+            <div class="kv">
+              <span
+                >API Key <span class="hint">外部程序调 /api/risky</span></span
+              ><span id="s_apikey"></span>
+            </div>
+            <button class="pri" id="saveAudit">保存审计设置</button>
+          </div>
+          <div class="card">
+            <h3>
+              GeoIP城市库
+              <span class="hint"
+                >风险Token检测与日志城市标注；每7天自动更新，失败保留旧库；地址可换
+                GeoLite2-City / GeoCN</span
+              >
+            </h3>
+            <div class="row">
+              <button id="geoRefresh">立即更新</button>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  <th>库</th>
+                  <th style="text-align: right">大小</th>
+                  <th>更新时间</th>
+                  <th>状态</th>
+                </tr>
+              </thead>
+              <tbody id="geoRows"></tbody>
+            </table>
           </div>
         </section>
 
@@ -985,35 +1067,6 @@
               <span>限速突发</span><input id="s_burst" type="number" min="1" />
             </div>
             <div class="kv">
-              <span>可疑Token阈值（IP数≥）</span
-              ><input id="s_stok" type="number" min="1" />
-            </div>
-            <div class="kv">
-              <span>可疑IP阈值（Token数≥）</span
-              ><input id="s_sip" type="number" min="1" />
-            </div>
-            <div class="kv">
-              <span>风险窗口（分钟）<span class="hint">城市漂移检测</span></span
-              ><input id="s_rwin" type="number" min="1" />
-            </div>
-            <div class="kv">
-              <span>风险城市数阈值（个≥）
-                <span class="hint">窗口内涉及境内城市数，境外不计</span></span
-              ><input id="s_rchg" type="number" min="1" />
-            </div>
-            <div class="kv">
-              <span>GeoCN库地址 <span class="hint">中国城市，优先查</span></span
-              ><input id="s_geocn" />
-            </div>
-            <div class="kv">
-              <span>GeoIP全球库地址 <span class="hint">境外兑底</span></span
-              ><input id="s_geourl" />
-            </div>
-            <div class="kv">
-              <span>API Key <span class="hint">外部程序调 /api/risky</span></span
-              ><span id="s_apikey"></span>
-            </div>
-            <div class="kv">
               <span
                 >日志保留天数 <span class="hint">过期整天自动删除</span></span
               ><input id="s_retain" type="number" min="1" />
@@ -1058,29 +1111,6 @@
                 </tr>
               </thead>
               <tbody id="cloudRows"></tbody>
-            </table>
-          </div>
-          <div class="card">
-            <h3>
-              GeoIP城市库
-              <span class="hint"
-                >风险Token检测与日志城市标注；每7天自动更新，失败保留旧库；地址可换
-                GeoLite2-City / GeoCN</span
-              >
-            </h3>
-            <div class="row">
-              <button id="geoRefresh">立即更新</button>
-            </div>
-            <table>
-              <thead>
-                <tr>
-                  <th>库</th>
-                  <th style="text-align: right">大小</th>
-                  <th>更新时间</th>
-                  <th>状态</th>
-                </tr>
-              </thead>
-              <tbody id="geoRows"></tbody>
             </table>
           </div>
           <div class="card">
@@ -1207,6 +1237,7 @@
         ({
           logs: loadLogs,
           analysis: loadAnalysis,
+          audit: loadAudit,
           ip: loadLists,
           ua: loadLists,
           token: loadLists,
@@ -1415,6 +1446,12 @@
           ),
           3,
         );
+      }
+      $("#aRefresh").onclick = loadAnalysis;
+
+      /* ── 审计 ── */
+      async function loadAudit() {
+        const d = await api("analysis");
         fillT(
           "#aSuspToken",
           (d.susp_tokens || []).map((x) =>
@@ -1454,7 +1491,7 @@
         const rk = await api("risky");
         $("#riskHint").textContent =
           `${rk.window_min}分钟内涉及境内城市≥${rk.min_cities}个（境外/港澳台=代理出口，不计）` +
-          (rk.geo_loaded ? "" : "；GeoIP库未加载，请到设置页更新");
+          (rk.geo_loaded ? "" : "；GeoIP库未加载，请点下方立即更新");
         fillT(
           "#aRisk",
           (rk.tokens || []).map((x) =>
@@ -1485,8 +1522,28 @@
           ),
           8,
         );
+        const st = await api("settings");
+        $("#s_stok").value = st.susp_token_ips;
+        $("#s_sip").value = st.susp_ip_tokens;
+        $("#s_rwin").value = st.risk_window_min;
+        $("#s_rchg").value = st.risk_city_changes;
+        $("#s_geocn").value = st.geo_cn_url;
+        $("#s_geourl").value = st.geo_db_url;
+        $("#s_apikey").replaceChildren(tokSpan(st.api_key || ""));
+        loadGeo();
       }
-      $("#aRefresh").onclick = loadAnalysis;
+      $("#auRefresh").onclick = loadAudit;
+      $("#saveAudit").onclick = async () => {
+        await saveSettingsPatch({
+          susp_token_ips: +$("#s_stok").value,
+          susp_ip_tokens: +$("#s_sip").value,
+          risk_window_min: +$("#s_rwin").value,
+          risk_city_changes: +$("#s_rchg").value,
+          geo_cn_url: $("#s_geocn").value,
+          geo_db_url: $("#s_geourl").value,
+        });
+        toast("审计设置已保存，立即生效");
+      };
 
       /* ── 名单 ── */
       async function loadLists() {
@@ -1656,23 +1713,20 @@
         $("#s_trusted").value = (d.trusted_proxies || []).join("\n");
         $("#s_rate").value = d.rate_per_min;
         $("#s_burst").value = d.rate_burst;
-        $("#s_stok").value = d.susp_token_ips;
-        $("#s_sip").value = d.susp_ip_tokens;
-        $("#s_rwin").value = d.risk_window_min;
-        $("#s_rchg").value = d.risk_city_changes;
-        $("#s_geocn").value = d.geo_cn_url;
-        $("#s_geourl").value = d.geo_db_url;
-        $("#s_apikey").replaceChildren(tokSpan(d.api_key || ""));
         $("#s_retain").value = d.log_retain_days;
         $("#s_cert").value = d.cert_domain;
         $("#s_asn").value = d.asn_url_template;
         $("#s_panel_path").textContent = "/" + d.panel_path + "/";
         $("#p_user").value = d.user;
         loadCloud();
-        loadGeo();
+      }
+      /* 部分字段提交：先取当前全量配置再覆盖本页字段，设置页与审计页互不踩踏 */
+      async function saveSettingsPatch(patch) {
+        const cur = await api("settings");
+        return api("settings", Object.assign({}, cur, patch));
       }
       $("#saveSettings").onclick = async () => {
-        const d = await api("settings", {
+        const d = await saveSettingsPatch({
           upstream: $("#s_upstream").value,
           sub_path: $("#s_sub_path").value,
           gateway_addr: $("#s_gateway_addr").value,
@@ -1685,12 +1739,6 @@
             .filter(Boolean),
           rate_per_min: +$("#s_rate").value,
           rate_burst: +$("#s_burst").value,
-          susp_token_ips: +$("#s_stok").value,
-          susp_ip_tokens: +$("#s_sip").value,
-          risk_window_min: +$("#s_rwin").value,
-          risk_city_changes: +$("#s_rchg").value,
-          geo_cn_url: $("#s_geocn").value,
-          geo_db_url: $("#s_geourl").value,
           log_retain_days: +$("#s_retain").value,
           cert_domain: $("#s_cert").value,
           asn_url_template: $("#s_asn").value,
@@ -1760,12 +1808,20 @@
             h(
               "tr",
               null,
-              h("td", null, x.name, x.type ? " " : "", x.type ? h("span", { class: "hint" }, x.type) : ""),
+              h(
+                "td",
+                null,
+                x.name,
+                x.type ? " " : "",
+                x.type ? h("span", { class: "hint" }, x.type) : "",
+              ),
               h("td", { class: "num dim" }, x.size ? fmtBytes(x.size) : "-"),
               h(
                 "td",
                 { class: "dim" },
-                x.mtime && !x.mtime.startsWith("0001") ? fmtTime(x.mtime) : "未获取",
+                x.mtime && !x.mtime.startsWith("0001")
+                  ? fmtTime(x.mtime)
+                  : "未获取",
               ),
               h(
                 "td",
