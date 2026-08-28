@@ -1,9 +1,11 @@
 package main
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -219,6 +221,112 @@ func TestExtractToken(t *testing.T) {
 		if got := extractToken(req); got != c.want {
 			t.Errorf("extractToken(%q)=%q want %q", c.url, got, c.want)
 		}
+	}
+}
+
+func TestRiskyTokens(t *testing.T) {
+	l, err := NewLogger(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	add := func(minAgo int, tok, ip string) {
+		l.Write(&LogEntry{TS: now.Add(-time.Duration(minAgo) * time.Minute), IP: ip, Token: tok})
+	}
+	lookup := func(ip string) string {
+		return map[string]string{"1.1.1.1": "中国 广东 深圳", "2.2.2.2": "中国 北京"}[ip]
+	}
+	// tokA：深圳→北京→深圳 = 2次变化；tokB：深圳→未知(不计)→深圳 = 0；tokC：变化在窗口外
+	add(50, "tokenAtokenAtokenA", "1.1.1.1")
+	add(40, "tokenAtokenAtokenA", "2.2.2.2")
+	add(30, "tokenAtokenAtokenA", "1.1.1.1")
+	add(45, "tokenBtokenBtokenB", "1.1.1.1")
+	add(35, "tokenBtokenBtokenB", "9.9.9.9")
+	add(25, "tokenBtokenBtokenB", "1.1.1.1")
+	add(600, "tokenCtokenCtokenC", "1.1.1.1")
+	add(590, "tokenCtokenCtokenC", "2.2.2.2")
+	l.Close()
+
+	out := l.RiskyTokens(lookup, time.Hour, 2, nil)
+	if len(out) != 1 || out[0].Token != "tokenAtokenAtokenA" {
+		t.Fatalf("应仅 tokenA 风险: %+v", out)
+	}
+	r := out[0]
+	if r.Changes != 2 || r.IPs != 2 || r.Reqs != 3 || len(r.Cities) != 3 {
+		t.Fatalf("tokenA 统计错误: %+v", r)
+	}
+	if got := l.RiskyTokens(lookup, time.Hour, 3, nil); len(got) != 0 {
+		t.Fatalf("阈值3应无风险: %+v", got)
+	}
+	if got := l.RiskyTokens(lookup, time.Hour, 2, map[string]bool{"tokenAtokenAtokenA": true}); len(got) != 0 {
+		t.Fatalf("黑名单排除后应为空: %+v", got)
+	}
+}
+
+func TestRiskyAPIAuth(t *testing.T) {
+	dir := t.TempDir()
+	store, err := LoadStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger, err := NewLogger(filepath.Join(dir, "logs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ad := NewAdmin(store, logger, NewCloudIPs(filepath.Join(dir, "cloud_ips.json")), NewGeoIP(filepath.Join(dir, "geocn.mmdb"), filepath.Join(dir, "geocity.mmdb")))
+	srv := httptest.NewServer(ad)
+	defer srv.Close()
+	_, panel := store.SecretsInfo()
+
+	get := func(key string) int {
+		req, _ := http.NewRequest("GET", srv.URL+"/"+panel+"/api/risky", nil)
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := get(""); got != 401 {
+		t.Fatalf("无凭证应401, got %d", got)
+	}
+	if got := get("wrong-key"); got != 401 {
+		t.Fatalf("错误 Key 应401, got %d", got)
+	}
+	if store.APIKey() == "" {
+		t.Fatal("首次启动应自动生成 API Key")
+	}
+	if got := get(store.APIKey()); got != 200 {
+		t.Fatalf("正确 Key 应200, got %d", got)
+	}
+
+	// ack：加入Token黑名单且幂等
+	ack := func(body string) (int, string) {
+		req, _ := http.NewRequest("POST", srv.URL+"/"+panel+"/api/risky/ack", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+store.APIKey())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if code, body := ack(`{"tokens":["tokenAtokenAtokenA"," "]}`); code != 200 || !strings.Contains(body, `"acked":1`) {
+		t.Fatalf("ack 应成功且 acked=1: %d %s", code, body)
+	}
+	if code, body := ack(`{"tokens":["tokenAtokenAtokenA"]}`); code != 200 || !strings.Contains(body, `"acked":0`) {
+		t.Fatalf("重复 ack 应幂等 acked=0: %d %s", code, body)
+	}
+	bl := store.Config().TokenBlacklist
+	if len(bl) != 1 || bl[0].Value != "tokenAtokenAtokenA" {
+		t.Fatalf("ack 后应进入Token黑名单: %+v", bl)
+	}
+	if code, _ := ack(`{"tokens":[]}`); code != 400 {
+		t.Fatalf("空 tokens 应400, got %d", code)
 	}
 }
 

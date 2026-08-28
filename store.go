@@ -27,25 +27,29 @@ type Entry struct {
 
 // Config 运行期可变配置（后台可改、立即热生效；监听地址类改动需重启）
 type Config struct {
-	Upstream       string   `json:"upstream"`
-	SubPath        string   `json:"sub_path"`
-	GatewayAddr    string   `json:"gateway_addr"`
-	AdminAddr      string   `json:"admin_addr"`
-	PanelTitle     string   `json:"panel_title"`
-	RealIPHeader   string   `json:"real_ip_header"`
-	TrustedProxies []string `json:"trusted_proxies"`
-	RatePerMin     float64  `json:"rate_per_min"`
-	RateBurst      int      `json:"rate_burst"`
-	SuspTokenIPs   int      `json:"susp_token_ips"`
-	SuspIPTokens   int      `json:"susp_ip_tokens"`
-	LogRetainDays  int      `json:"log_retain_days"` // 日志保留天数，过期整天文件自动删除
-	CertDomain     string   `json:"cert_domain"`
-	ASNURLTemplate string   `json:"asn_url_template"`
-	IPWhitelist    []Entry  `json:"ip_whitelist"`
-	IPBlacklist    []Entry  `json:"ip_blacklist"`
-	UABan          []Entry  `json:"ua_ban"`
-	UAAllow        []Entry  `json:"ua_allow"`
-	TokenBlacklist []Entry  `json:"token_blacklist"` // 语义：仅从统计中排除+监控，不拦截请求
+	Upstream        string   `json:"upstream"`
+	SubPath         string   `json:"sub_path"`
+	GatewayAddr     string   `json:"gateway_addr"`
+	AdminAddr       string   `json:"admin_addr"`
+	PanelTitle      string   `json:"panel_title"`
+	RealIPHeader    string   `json:"real_ip_header"`
+	TrustedProxies  []string `json:"trusted_proxies"`
+	RatePerMin      float64  `json:"rate_per_min"`
+	RateBurst       int      `json:"rate_burst"`
+	SuspTokenIPs    int      `json:"susp_token_ips"`
+	SuspIPTokens    int      `json:"susp_ip_tokens"`
+	GeoCNURL        string   `json:"geo_cn_url"`        // GeoCN 中国城市库下载地址（mmdb）
+	GeoDBURL        string   `json:"geo_db_url"`        // GeoIP 城市库下载地址（mmdb）
+	RiskWindowMin   int      `json:"risk_window_min"`   // 风险检测时间窗（分钟）
+	RiskCityChanges int      `json:"risk_city_changes"` // 窗口内城市变化次数阈值
+	LogRetainDays   int      `json:"log_retain_days"`   // 日志保留天数，过期整天文件自动删除
+	CertDomain      string   `json:"cert_domain"`
+	ASNURLTemplate  string   `json:"asn_url_template"`
+	IPWhitelist     []Entry  `json:"ip_whitelist"`
+	IPBlacklist     []Entry  `json:"ip_blacklist"`
+	UABan           []Entry  `json:"ua_ban"`
+	UAAllow         []Entry  `json:"ua_allow"`
+	TokenBlacklist  []Entry  `json:"token_blacklist"` // 语义：仅从统计中排除+监控，不拦截请求
 }
 
 func (c *Config) list(name string) *[]Entry {
@@ -69,6 +73,7 @@ type Secrets struct {
 	User      string `json:"user"`
 	PassHash  string `json:"pass_hash"`
 	PanelPath string `json:"panel_path"`
+	APIKey    string `json:"api_key"` // 外部程序调用 /api/risky 的 Bearer 凭证
 }
 
 // Rules 网关热路径使用的已编译规则快照（atomic 替换实现热加载）
@@ -98,18 +103,22 @@ func randHex(n int) string {
 
 func defaultConfig() Config {
 	return Config{
-		SubPath:        "/api/v1/client/subscribe",
-		GatewayAddr:    ":18080",
-		AdminAddr:      "127.0.0.1:18081",
-		PanelTitle:     "SubGate",
-		RealIPHeader:   "CF-Connecting-IP",
-		TrustedProxies: []string{"127.0.0.0/8", "::1/128"},
-		RatePerMin:     20,
-		RateBurst:      5,
-		SuspTokenIPs:   3,
-		SuspIPTokens:   3,
-		LogRetainDays:  5,
-		ASNURLTemplate: defaultASNTemplate,
+		SubPath:         "/api/v1/client/subscribe",
+		GatewayAddr:     ":18080",
+		AdminAddr:       "127.0.0.1:18081",
+		PanelTitle:      "SubGate",
+		RealIPHeader:    "CF-Connecting-IP",
+		TrustedProxies:  []string{"127.0.0.0/8", "::1/128"},
+		RatePerMin:      20,
+		RateBurst:       5,
+		SuspTokenIPs:    3,
+		SuspIPTokens:    3,
+		GeoCNURL:        defaultGeoCNURL,
+		GeoDBURL:        defaultGeoDBURL,
+		RiskWindowMin:   1440,
+		RiskCityChanges: 3,
+		LogRetainDays:   5,
+		ASNURLTemplate:  defaultASNTemplate,
 	}
 }
 
@@ -138,6 +147,18 @@ func applyDefaults(c *Config) {
 	}
 	if c.SuspIPTokens < 1 {
 		c.SuspIPTokens = d.SuspIPTokens
+	}
+	if c.GeoCNURL == "" {
+		c.GeoCNURL = d.GeoCNURL
+	}
+	if c.GeoDBURL == "" {
+		c.GeoDBURL = d.GeoDBURL
+	}
+	if c.RiskWindowMin < 1 {
+		c.RiskWindowMin = d.RiskWindowMin
+	}
+	if c.RiskCityChanges < 1 {
+		c.RiskCityChanges = d.RiskCityChanges
 	}
 	if c.LogRetainDays < 1 {
 		c.LogRetainDays = d.LogRetainDays
@@ -178,7 +199,7 @@ func writeSecrets(dir, user, pass, panel string) (Secrets, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return Secrets{}, err
 	}
-	sec := Secrets{User: user, PassHash: string(h), PanelPath: panel}
+	sec := Secrets{User: user, PassHash: string(h), PanelPath: panel, APIKey: randHex(24)}
 	return sec, writeJSONFile(filepath.Join(dir, "secrets.json"), sec)
 }
 
@@ -214,6 +235,12 @@ func LoadStore(dir string) (*Store, error) {
 		}
 		s.sec = sec
 		log.Printf("首次启动，已生成管理员账号 admin / %s ，后台路径 /%s/ （请立即记录）", pass, sec.PanelPath)
+	}
+	if s.sec.APIKey == "" { // 旧版本升级：补生成 API Key
+		s.sec.APIKey = randHex(24)
+		if err := writeJSONFile(sp, s.sec); err != nil {
+			return nil, err
+		}
 	}
 	s.compile()
 	return s, nil
@@ -309,6 +336,17 @@ func (s *Store) SecretsInfo() (user, panelPath string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.sec.User, s.sec.PanelPath
+}
+
+func (s *Store) APIKey() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sec.APIKey
+}
+
+func (s *Store) CheckAPIKey(k string) bool {
+	key := s.APIKey()
+	return key != "" && subtle.ConstantTimeCompare([]byte(key), []byte(k)) == 1
 }
 
 func (s *Store) CheckLogin(user, pass string) bool {

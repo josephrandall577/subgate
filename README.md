@@ -34,12 +34,40 @@ curl -fsSL https://raw.githubusercontent.com/josephrandall577/subgate/main/deplo
 - **白名单最高优先**：代码结构上先判白名单直达反代，不依赖拦截顺序。
 - **云IP库刷新失败**：按厂商原子替换，任一厂商抓取失败则保留其旧网段。
 
+## 风险Token API（供外部程序轮询）
+
+完整接口参考见 [API.md](API.md)（含全部后台 API）。
+
+判定：时间窗内某 token 拉取 IP 所属**城市**的序列相邻变化次数 ≥ 阈值（城市未知不计，避免误报；Token黑名单排除）。窗口/阈值/库地址均在设置页可改。基于日志扫描实时计算，无额外状态，重启不丢。
+
+```bash
+curl -H "Authorization: Bearer <api_key>" https://后台地址/<后台路径>/api/risky
+# api_key 在 data/secrets.json，设置页可查看复制；后台登录会话也可直接访问
+
+# 程序侧重置 token 后确认，后续 /api/risky 不再返回该 token：
+curl -X POST -H "Authorization: Bearer <api_key>" -H "Content-Type: application/json" \
+  -d '{"tokens":["<token1>","<token2>"]}' https://后台地址/<后台路径>/api/risky/ack
+```
+
+响应：
+
+```json
+{"window_min":1440,"min_changes":3,"geo_loaded":true,"generated_at":"…",
+ "tokens":[{"token":"…","changes":4,"cities":["广东省 深圳市","河南省 郑州市"],"ips":3,"reqs":27,"first_ts":"…","last_ts":"…"}]}
+```
+
+推荐流程：轮询 `/api/risky` → 程序侧重置 → `POST /api/risky/ack`。ack 将 token 加入 Token 黑名单（仅监控不拦截）：泄露客户端重置后仍会持续拉取旧 token，它不会自行消失，入黑名单后永久排除于风险列表与分析统计，且可在后台“Token黑名单”页观察谁还在拉取死链接；手动移除即恢复检测。不调 ack 也可：调用方自行按“token 已不存在则跳过”去重（但旧 token 会一直占着风险列表）。
+
+GeoIP 双库：[GeoCN](https://github.com/ljxi/GeoCN)（中国大陆城市级精度，优先查）+ [GeoLite2-City 镜像](https://github.com/P3TERX/GeoLite.mmdb)（境外兑底），每7天自动更新，失败保留旧库；日志页城市列为查询时实时标注，不落盘。
+
 ## 文件布局
 
 ```text
-data/secrets.json     部署期机密（账号、bcrypt密码、随机后台路径）— 升级不覆盖
-data/config.json      运行期配置（上游、名单、UA规则、限速…）— 后台改动立即热生效
+data/secrets.json     部署期机密（账号、bcrypt密码、随机后台路径、API Key）— 升级不覆盖
+data/config.json      运行期配置（上游、名单、UA规则、限速、风险阈值…）— 后台改动立即热生效
 data/cloud_ips.json   云厂商CIDR缓存
+data/geocn.mmdb       GeoCN 中国城市库（自动下载/更新）
+data/geocity.mmdb     GeoLite2-City 全球库（自动下载/更新）
 data/logs/access-YYYY-MM-DD.jsonl   按天访问日志（JSONL，导入/导出/清理均基于此；默认保留5天自动清理，天数可在设置页调整）
 ```
 

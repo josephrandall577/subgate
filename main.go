@@ -48,6 +48,8 @@ func main() {
 	}()
 	cloud := NewCloudIPs(filepath.Join(*dataDir, "cloud_ips.json"))
 	go cloud.AutoRefresh(store)
+	geo := NewGeoIP(filepath.Join(*dataDir, "geocn.mmdb"), filepath.Join(*dataDir, "geocity.mmdb"))
+	go geo.AutoRefresh(store)
 
 	cfg := store.Config()
 	if cfg.Upstream == "" {
@@ -59,7 +61,7 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 65 * time.Second,
 	}
 	adSrv := &http.Server{
-		Addr: cfg.AdminAddr, Handler: NewAdmin(store, logger, cloud),
+		Addr: cfg.AdminAddr, Handler: NewAdmin(store, logger, cloud, geo),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

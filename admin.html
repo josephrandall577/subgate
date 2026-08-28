@@ -606,6 +606,7 @@
                   <tr>
                     <th>时间</th>
                     <th>IP</th>
+                    <th>城市</th>
                     <th>请求</th>
                     <th>Token</th>
                     <th>状态</th>
@@ -724,6 +725,26 @@
                   </tr>
                 </thead>
                 <tbody id="aSuspIP"></tbody>
+              </table>
+            </div>
+            <div class="card">
+              <h3>
+                风险Token（城市漂移）
+                <span class="hint" id="riskHint"></span>
+              </h3>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Token</th>
+                    <th style="text-align: right">变化</th>
+                    <th>城市轨迹</th>
+                    <th style="text-align: right">IP数</th>
+                    <th style="text-align: right">请求数</th>
+                    <th>最近</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="aRisk"></tbody>
               </table>
             </div>
           </div>
@@ -971,6 +992,26 @@
               ><input id="s_sip" type="number" min="1" />
             </div>
             <div class="kv">
+              <span>风险窗口（分钟）<span class="hint">城市漂移检测</span></span
+              ><input id="s_rwin" type="number" min="1" />
+            </div>
+            <div class="kv">
+              <span>风险城市变化阈值（次≥）</span
+              ><input id="s_rchg" type="number" min="1" />
+            </div>
+            <div class="kv">
+              <span>GeoCN库地址 <span class="hint">中国城市，优先查</span></span
+              ><input id="s_geocn" />
+            </div>
+            <div class="kv">
+              <span>GeoIP全球库地址 <span class="hint">境外兑底</span></span
+              ><input id="s_geourl" />
+            </div>
+            <div class="kv">
+              <span>API Key <span class="hint">外部程序调 /api/risky</span></span
+              ><span id="s_apikey"></span>
+            </div>
+            <div class="kv">
               <span
                 >日志保留天数 <span class="hint">过期整天自动删除</span></span
               ><input id="s_retain" type="number" min="1" />
@@ -1015,6 +1056,29 @@
                 </tr>
               </thead>
               <tbody id="cloudRows"></tbody>
+            </table>
+          </div>
+          <div class="card">
+            <h3>
+              GeoIP城市库
+              <span class="hint"
+                >风险Token检测与日志城市标注；每7天自动更新，失败保留旧库；地址可换
+                GeoLite2-City / GeoCN</span
+              >
+            </h3>
+            <div class="row">
+              <button id="geoRefresh">立即更新</button>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  <th>库</th>
+                  <th style="text-align: right">大小</th>
+                  <th>更新时间</th>
+                  <th>状态</th>
+                </tr>
+              </thead>
+              <tbody id="geoRows"></tbody>
             </table>
           </div>
           <div class="card">
@@ -1208,6 +1272,7 @@
               null,
               h("td", { class: "dim nowrap mono" }, fmtTS(e.ts)),
               h("td", { class: "mono" }, e.ip),
+              h("td", { class: "dim" }, e.city || ""),
               h("td", { class: "mono" }, e.method + " " + e.path),
               h("td", null, e.token ? tokSpan(e.token) : ""),
               h("td", null, stBadge(e)),
@@ -1221,7 +1286,7 @@
               h("td", null, banBtn(e.ip)),
             ),
           ),
-          9,
+          10,
         );
         $("#logCount").textContent =
           `共 ${entries.length} 条（最新在前，最多500条）`;
@@ -1383,6 +1448,39 @@
             ),
           ),
           4,
+        );
+        const rk = await api("risky");
+        $("#riskHint").textContent =
+          `${rk.window_min}分钟内城市变化≥${rk.min_changes}次` +
+          (rk.geo_loaded ? "" : "；GeoIP库未加载，请到设置页更新");
+        fillT(
+          "#aRisk",
+          (rk.tokens || []).map((x) =>
+            h(
+              "tr",
+              null,
+              h("td", null, tokSpan(x.token)),
+              numTd(x.changes),
+              h(
+                "td",
+                { class: "dim", title: (x.cities || []).join(" → ") },
+                (x.cities || []).join(" → "),
+              ),
+              numTd(x.ips),
+              numTd(x.reqs),
+              h("td", { class: "dim nowrap" }, fmtTS(x.last_ts)),
+              h(
+                "td",
+                null,
+                h(
+                  "button",
+                  { class: "mini", "data-act": "blt", "data-token": x.token },
+                  "加入Token黑名单",
+                ),
+              ),
+            ),
+          ),
+          7,
         );
       }
       $("#aRefresh").onclick = loadAnalysis;
@@ -1557,12 +1655,18 @@
         $("#s_burst").value = d.rate_burst;
         $("#s_stok").value = d.susp_token_ips;
         $("#s_sip").value = d.susp_ip_tokens;
+        $("#s_rwin").value = d.risk_window_min;
+        $("#s_rchg").value = d.risk_city_changes;
+        $("#s_geocn").value = d.geo_cn_url;
+        $("#s_geourl").value = d.geo_db_url;
+        $("#s_apikey").replaceChildren(tokSpan(d.api_key || ""));
         $("#s_retain").value = d.log_retain_days;
         $("#s_cert").value = d.cert_domain;
         $("#s_asn").value = d.asn_url_template;
         $("#s_panel_path").textContent = "/" + d.panel_path + "/";
         $("#p_user").value = d.user;
         loadCloud();
+        loadGeo();
       }
       $("#saveSettings").onclick = async () => {
         const d = await api("settings", {
@@ -1580,6 +1684,10 @@
           rate_burst: +$("#s_burst").value,
           susp_token_ips: +$("#s_stok").value,
           susp_ip_tokens: +$("#s_sip").value,
+          risk_window_min: +$("#s_rwin").value,
+          risk_city_changes: +$("#s_rchg").value,
+          geo_cn_url: $("#s_geocn").value,
+          geo_db_url: $("#s_geourl").value,
           log_retain_days: +$("#s_retain").value,
           cert_domain: $("#s_cert").value,
           asn_url_template: $("#s_asn").value,
@@ -1639,6 +1747,47 @@
         } finally {
           e.target.disabled = false;
           e.target.textContent = "立即刷新";
+        }
+      };
+      async function loadGeo() {
+        const d = await api("geoip");
+        fillT(
+          "#geoRows",
+          (d.dbs || []).map((x) =>
+            h(
+              "tr",
+              null,
+              h("td", null, x.name, x.type ? " " : "", x.type ? h("span", { class: "hint" }, x.type) : ""),
+              h("td", { class: "num dim" }, x.size ? fmtBytes(x.size) : "-"),
+              h(
+                "td",
+                { class: "dim" },
+                x.mtime && !x.mtime.startsWith("0001") ? fmtTime(x.mtime) : "未获取",
+              ),
+              h(
+                "td",
+                null,
+                x.err
+                  ? h("span", { class: "badge drop", title: x.err }, "失败")
+                  : x.loaded
+                    ? h("span", { class: "badge ok" }, "正常")
+                    : h("span", { class: "badge warn" }, "未加载"),
+              ),
+            ),
+          ),
+          4,
+        );
+      }
+      $("#geoRefresh").onclick = async (e) => {
+        e.target.disabled = true;
+        e.target.textContent = "下载中（库较大请耐心等待）…";
+        try {
+          await api("geoip/refresh", {});
+          await loadGeo();
+          toast("GeoIP库已更新（状态见下表）");
+        } finally {
+          e.target.disabled = false;
+          e.target.textContent = "立即更新";
         }
       };
       $("#certCheck").onclick = async () => {

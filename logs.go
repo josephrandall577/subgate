@@ -23,6 +23,7 @@ type LogEntry struct {
 	UA     string    `json:"ua"`
 	Token  string    `json:"token,omitempty"`
 	Block  string    `json:"block,omitempty"` // 拦截原因，空=放行
+	City   string    `json:"city,omitempty"`  // 仅查询响应时实时填充，不落盘
 }
 
 const dayFmt = "2006-01-02"
@@ -340,6 +341,80 @@ func (l *Logger) AnalyzeToday(tokenBL map[string]bool, tokenIPThresh, ipTokenThr
 		a.SuspIPs = a.SuspIPs[:50]
 	}
 	return a
+}
+
+type RiskyToken struct {
+	Token   string    `json:"token"`
+	Changes int       `json:"changes"`
+	Cities  []string  `json:"cities"` // 城市变化轨迹（连续去重，最多30段）
+	IPs     int       `json:"ips"`
+	Reqs    int       `json:"reqs"`
+	FirstTS time.Time `json:"first_ts"`
+	LastTS  time.Time `json:"last_ts"`
+}
+
+// RiskyTokens 扫描时间窗内日志：token 拉取 IP 的城市序列相邻变化 ≥ minChanges 判为风险。
+// 城市未知（内网/库未命中）不计变化，避免误报；exclude（Token黑名单）跳过。零常驻状态，重启不丢。
+func (l *Logger) RiskyTokens(lookup func(ip string) string, window time.Duration, minChanges int, exclude map[string]bool) []RiskyToken {
+	cutoff := time.Now().Add(-window)
+	cutDay := cutoff.Format(dayFmt)
+	var files []string
+	for _, p := range l.files("all") { // 只读覆盖窗口的日文件
+		d := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(p), "access-"), ".jsonl")
+		if d >= cutDay {
+			files = append(files, p)
+		}
+	}
+	cityOf := map[string]string{} // IP→城市查询缓存
+	type acc struct {
+		r    RiskyToken
+		ips  map[string]bool
+		last string
+	}
+	m := map[string]*acc{}
+	forEachEntry(files, func(e LogEntry) {
+		if e.Token == "" || exclude[e.Token] || e.TS.Before(cutoff) {
+			return
+		}
+		a := m[e.Token]
+		if a == nil {
+			a = &acc{ips: map[string]bool{}}
+			a.r.Token, a.r.FirstTS = e.Token, e.TS
+			m[e.Token] = a
+		}
+		a.r.Reqs++
+		a.r.LastTS = e.TS
+		a.ips[e.IP] = true
+		city, ok := cityOf[e.IP]
+		if !ok {
+			city = lookup(e.IP)
+			cityOf[e.IP] = city
+		}
+		if city == "" {
+			return
+		}
+		if a.last != "" && city != a.last {
+			a.r.Changes++
+		}
+		if city != a.last && len(a.r.Cities) < 30 {
+			a.r.Cities = append(a.r.Cities, city)
+		}
+		a.last = city
+	})
+	var out []RiskyToken
+	for _, a := range m {
+		if a.r.Changes >= minChanges {
+			a.r.IPs = len(a.ips)
+			out = append(out, a.r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Changes != out[j].Changes {
+			return out[i].Changes > out[j].Changes
+		}
+		return out[i].Token < out[j].Token
+	})
+	return out
 }
 
 // TokenStats 黑名单Token监控：今天各Token被哪些IP拉取过几次。

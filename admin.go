@@ -24,15 +24,16 @@ type Admin struct {
 	store    *Store
 	logger   *Logger
 	cloud    *CloudIPs
+	geo      *GeoIP
 	prefix   string
 	mu       sync.Mutex
 	sessions map[string]time.Time
 	mux      *http.ServeMux
 }
 
-func NewAdmin(store *Store, logger *Logger, cloud *CloudIPs) *Admin {
+func NewAdmin(store *Store, logger *Logger, cloud *CloudIPs, geo *GeoIP) *Admin {
 	_, panel := store.SecretsInfo()
-	a := &Admin{store: store, logger: logger, cloud: cloud, prefix: "/" + panel, sessions: map[string]time.Time{}}
+	a := &Admin{store: store, logger: logger, cloud: cloud, geo: geo, prefix: "/" + panel, sessions: map[string]time.Time{}}
 	p := a.prefix
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+p, func(w http.ResponseWriter, r *http.Request) {
@@ -58,6 +59,10 @@ func NewAdmin(store *Store, logger *Logger, cloud *CloudIPs) *Admin {
 	reg("POST "+p+"/api/password", a.passwordPost)
 	reg("GET "+p+"/api/cloudips", a.cloudGet)
 	reg("POST "+p+"/api/cloudips/refresh", a.cloudRefresh)
+	reg("GET "+p+"/api/geoip", a.geoGet)
+	reg("POST "+p+"/api/geoip/refresh", a.geoRefresh)
+	mux.Handle("GET "+p+"/api/risky", a.keyOrAuth(a.risky))         // 后台会话或 Bearer API Key（供外部程序轮询）
+	mux.Handle("POST "+p+"/api/risky/ack", a.keyOrAuth(a.riskyAck)) // 程序侧重置后确认，后续不再返回
 	reg("GET "+p+"/api/certinfo", a.certInfo)
 	// 隐藏路径之外的一切访问：静默断连，不提示
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { drop(w) })
@@ -98,6 +103,17 @@ func (a *Admin) auth(next http.HandlerFunc) http.Handler {
 			a.mu.Unlock()
 		}
 		jsonErr(w, http.StatusUnauthorized, "未登录或会话已过期")
+	})
+}
+
+// keyOrAuth 会话 Cookie 或 Authorization: Bearer <api_key> 任一通过。
+func (a *Admin) keyOrAuth(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if k, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && a.store.CheckAPIKey(strings.TrimSpace(k)) {
+			next(w, r)
+			return
+		}
+		a.auth(next).ServeHTTP(w, r)
 	})
 }
 
@@ -157,6 +173,9 @@ func (a *Admin) logsGet(w http.ResponseWriter, r *http.Request) {
 		Token: strings.TrimSpace(q.Get("token")), UA: strings.TrimSpace(q.Get("ua")),
 		SubOnly: q.Get("subonly") == "1", BlockOnly: q.Get("block") == "1", SubPrefix: a.store.Config().SubPath, Limit: limit,
 	})
+	for i := range entries { // 城市查询时实时标注，不落盘，换库后历史日志自动生效
+		entries[i].City = a.geo.LookupIP(entries[i].IP)
+	}
 	jsonOK(w, map[string]any{"entries": entries})
 }
 
@@ -210,6 +229,59 @@ func (a *Admin) analysis(w http.ResponseWriter, _ *http.Request) {
 		bl[e.Value] = true
 	}
 	jsonOK(w, a.logger.AnalyzeToday(bl, cfg.SuspTokenIPs, cfg.SuspIPTokens))
+}
+
+// risky 风险Token：时间窗内拉取IP城市变化达阈。外部程序轮询后自行重置 token；
+// 已重置的旧 token 在窗口滑出前仍会出现，调用方按“token 已不存在则跳过”处理即可幂等。
+func (a *Admin) risky(w http.ResponseWriter, _ *http.Request) {
+	cfg := a.store.Config()
+	bl := map[string]bool{}
+	for _, e := range cfg.TokenBlacklist {
+		bl[e.Value] = true
+	}
+	toks := a.logger.RiskyTokens(a.geo.LookupIP, time.Duration(cfg.RiskWindowMin)*time.Minute, cfg.RiskCityChanges, bl)
+	if toks == nil {
+		toks = []RiskyToken{}
+	}
+	jsonOK(w, map[string]any{
+		"window_min": cfg.RiskWindowMin, "min_changes": cfg.RiskCityChanges,
+		"geo_loaded": a.geo.Loaded(), "generated_at": time.Now(), "tokens": toks,
+	})
+}
+
+// riskyAck 确认风险 token 已处理（程序侧已重置）：加入 Token 黑名单（仅监控不拦截）。
+// 泄露客户端重置后仍会持续拉取旧 token，它不会自行滑出窗口；入黑名单后 /api/risky 与分析统计永久排除，
+// 并可在后台“Token黑名单”页观察后续拉取；手动移除即恢复检测。
+func (a *Admin) riskyAck(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Tokens []string `json:"tokens"`
+	}
+	if readJSON(r, &in) != nil || len(in.Tokens) == 0 {
+		jsonErr(w, http.StatusBadRequest, "参数错误：需 {\"tokens\":[\"...\"]}")
+		return
+	}
+	acked := 0
+	err := a.store.Update(func(c *Config) error {
+		have := map[string]bool{}
+		for _, e := range c.TokenBlacklist {
+			have[e.Value] = true
+		}
+		for _, t := range in.Tokens {
+			t = strings.TrimSpace(t)
+			if t == "" || have[t] {
+				continue
+			}
+			have[t] = true
+			c.TokenBlacklist = append(c.TokenBlacklist, Entry{Value: t, Remark: "风险已处理 " + time.Now().Format("2006-01-02")})
+			acked++
+		}
+		return nil
+	})
+	if err != nil {
+		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	jsonOK(w, map[string]int{"acked": acked})
 }
 
 type listItem struct {
@@ -395,6 +467,8 @@ func (a *Admin) settingsGet(w http.ResponseWriter, _ *http.Request) {
 		"trusted_proxies": cfg.TrustedProxies,
 		"rate_per_min":    cfg.RatePerMin, "rate_burst": cfg.RateBurst,
 		"susp_token_ips": cfg.SuspTokenIPs, "susp_ip_tokens": cfg.SuspIPTokens,
+		"risk_window_min": cfg.RiskWindowMin, "risk_city_changes": cfg.RiskCityChanges,
+		"geo_cn_url": cfg.GeoCNURL, "geo_db_url": cfg.GeoDBURL, "api_key": a.store.APIKey(),
 		"log_retain_days": cfg.LogRetainDays,
 		"cert_domain":     cfg.CertDomain, "asn_url_template": cfg.ASNURLTemplate,
 		"user": user, "panel_path": panel,
@@ -403,20 +477,24 @@ func (a *Admin) settingsGet(w http.ResponseWriter, _ *http.Request) {
 
 func (a *Admin) settingsPost(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Upstream       string   `json:"upstream"`
-		SubPath        string   `json:"sub_path"`
-		GatewayAddr    string   `json:"gateway_addr"`
-		AdminAddr      string   `json:"admin_addr"`
-		PanelTitle     string   `json:"panel_title"`
-		RealIPHeader   string   `json:"real_ip_header"`
-		TrustedProxies []string `json:"trusted_proxies"`
-		RatePerMin     float64  `json:"rate_per_min"`
-		RateBurst      int      `json:"rate_burst"`
-		SuspTokenIPs   int      `json:"susp_token_ips"`
-		SuspIPTokens   int      `json:"susp_ip_tokens"`
-		LogRetainDays  int      `json:"log_retain_days"`
-		CertDomain     string   `json:"cert_domain"`
-		ASNURLTemplate string   `json:"asn_url_template"`
+		Upstream        string   `json:"upstream"`
+		SubPath         string   `json:"sub_path"`
+		GatewayAddr     string   `json:"gateway_addr"`
+		AdminAddr       string   `json:"admin_addr"`
+		PanelTitle      string   `json:"panel_title"`
+		RealIPHeader    string   `json:"real_ip_header"`
+		TrustedProxies  []string `json:"trusted_proxies"`
+		RatePerMin      float64  `json:"rate_per_min"`
+		RateBurst       int      `json:"rate_burst"`
+		SuspTokenIPs    int      `json:"susp_token_ips"`
+		SuspIPTokens    int      `json:"susp_ip_tokens"`
+		RiskWindowMin   int      `json:"risk_window_min"`
+		RiskCityChanges int      `json:"risk_city_changes"`
+		GeoCNURL        string   `json:"geo_cn_url"`
+		GeoDBURL        string   `json:"geo_db_url"`
+		LogRetainDays   int      `json:"log_retain_days"`
+		CertDomain      string   `json:"cert_domain"`
+		ASNURLTemplate  string   `json:"asn_url_template"`
 	}
 	if readJSON(r, &in) != nil {
 		jsonErr(w, http.StatusBadRequest, "参数错误")
@@ -437,8 +515,8 @@ func (a *Admin) settingsPost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if in.RatePerMin <= 0 || in.RateBurst < 1 || in.SuspTokenIPs < 1 || in.SuspIPTokens < 1 || in.LogRetainDays < 1 {
-		jsonErr(w, http.StatusBadRequest, "限速/阈值/日志保留天数须为正数")
+	if in.RatePerMin <= 0 || in.RateBurst < 1 || in.SuspTokenIPs < 1 || in.SuspIPTokens < 1 || in.LogRetainDays < 1 || in.RiskWindowMin < 1 || in.RiskCityChanges < 1 {
+		jsonErr(w, http.StatusBadRequest, "限速/阈值/窗口/日志保留天数须为正数")
 		return
 	}
 	if !strings.Contains(in.GatewayAddr, ":") || !strings.Contains(in.AdminAddr, ":") {
@@ -453,6 +531,8 @@ func (a *Admin) settingsPost(w http.ResponseWriter, r *http.Request) {
 		c.TrustedProxies = in.TrustedProxies
 		c.RatePerMin, c.RateBurst = in.RatePerMin, in.RateBurst
 		c.SuspTokenIPs, c.SuspIPTokens = in.SuspTokenIPs, in.SuspIPTokens
+		c.RiskWindowMin, c.RiskCityChanges = in.RiskWindowMin, in.RiskCityChanges
+		c.GeoCNURL, c.GeoDBURL = strings.TrimSpace(in.GeoCNURL), strings.TrimSpace(in.GeoDBURL)
 		c.LogRetainDays = in.LogRetainDays
 		c.CertDomain, c.ASNURLTemplate = strings.TrimSpace(in.CertDomain), in.ASNURLTemplate
 		return nil
@@ -492,6 +572,16 @@ func (a *Admin) cloudGet(w http.ResponseWriter, _ *http.Request) {
 func (a *Admin) cloudRefresh(w http.ResponseWriter, _ *http.Request) {
 	a.cloud.Refresh(a.store.Config().ASNURLTemplate)
 	jsonOK(w, map[string]any{"providers": a.cloud.Status()})
+}
+
+func (a *Admin) geoGet(w http.ResponseWriter, _ *http.Request) {
+	jsonOK(w, map[string]any{"dbs": a.geo.Status()})
+}
+
+func (a *Admin) geoRefresh(w http.ResponseWriter, _ *http.Request) {
+	cfg := a.store.Config()
+	a.geo.Refresh(cfg.GeoCNURL, cfg.GeoDBURL) // 失败保留旧库，错误随状态返回
+	jsonOK(w, map[string]any{"dbs": a.geo.Status()})
 }
 
 func (a *Admin) certInfo(w http.ResponseWriter, _ *http.Request) {
