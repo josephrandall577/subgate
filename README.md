@@ -38,7 +38,9 @@ curl -fsSL https://raw.githubusercontent.com/josephrandall577/subgate/main/deplo
 
 完整接口参考见 [API.md](API.md)（含全部后台 API）。
 
-判定：时间窗内某 token 拉取 IP 涉及的**境内不同城市数** ≥ 阈值（境外/港澳台为代理出口不计，城市未知不计；Token黑名单排除；不用切换次数——双设备两地交替拉取不会误报）。窗口/阈值/库地址均在后台“审计”页可改。基于日志扫描实时计算，无额外状态，重启不丢。
+判定：时间窗内某 token 拉取 IP 涉及的**有效中国大陆城市数** ≥ 阈值。默认最近 **24 小时 ≥ 4 个有效城市**，每城须 **至少 2 次请求且首末次请求跨度 ≥ 10 分钟**，过滤偶发定位与短时重试。境外/港澳台、未知城市不计，Token 黑名单排除，不以城市切换次数判定。窗口、有效城市阈值、每城条件、库地址均在后台“审计”页可改。原始/有效城市数同时展示；基于日志实时计算，无额外状态，重启不丢。风险只是提示，不自动封禁。
+
+旧配置升级保留已有城市阈值，自动补齐每城条件（2 次 / 10 分钟）；若原阈值为 3，可在审计页改为推荐值 4。
 
 ```bash
 curl -H "Authorization: Bearer <api_key>" https://后台地址/<后台路径>/api/risky
@@ -52,8 +54,8 @@ curl -X POST -H "Authorization: Bearer <api_key>" -H "Content-Type: application/
 响应：
 
 ```json
-{"window_min":1440,"min_changes":3,"geo_loaded":true,"generated_at":"…",
- "tokens":[{"token":"…","changes":4,"cities":["广东省 深圳市","河南省 郑州市"],"ips":3,"reqs":27,"first_ts":"…","last_ts":"…"}]}
+{"window_min":1440,"min_cities":4,"min_city_reqs":2,"min_city_span_min":10,"geo_loaded":true,"generated_at":"…",
+ "tokens":[{"token":"…","city_count":4,"effective_city_count":4,"effective_cities":["广东省 深圳市","河南省 郑州市","上海市","浙江省 杭州市"],"changes":17,"cities":["广东省 深圳市","河南省 郑州市","上海市","浙江省 杭州市"],"ips":5,"reqs":27,"first_ts":"…","last_ts":"…"}]}
 ```
 
 推荐流程：轮询 `/api/risky` → 程序侧重置 → `POST /api/risky/ack`。ack 将 token 加入 Token 黑名单（仅监控不拦截）：泄露客户端重置后仍会持续拉取旧 token，它不会自行消失，入黑名单后永久排除于风险列表与分析统计，且可在后台“Token黑名单”页观察谁还在拉取死链接；手动移除即恢复检测。不调 ack 也可：调用方自行按“token 已不存在则跳过”去重（但旧 token 会一直占着风险列表）。

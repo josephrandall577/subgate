@@ -241,6 +241,9 @@ func TestRiskyTokens(t *testing.T) {
 	add(50, "tokenAtokenAtokenA", "1.1.1.1")
 	add(40, "tokenAtokenAtokenA", "2.2.2.2")
 	add(30, "tokenAtokenAtokenA", "3.3.3.3")
+	add(20, "tokenAtokenAtokenA", "1.1.1.1")
+	add(15, "tokenAtokenAtokenA", "2.2.2.2")
+	add(10, "tokenAtokenAtokenA", "3.3.3.3")
 	add(45, "tokenBtokenBtokenB", "1.1.1.1")
 	add(35, "tokenBtokenBtokenB", "9.9.9.9")
 	add(25, "tokenBtokenBtokenB", "1.1.1.1")
@@ -253,18 +256,18 @@ func TestRiskyTokens(t *testing.T) {
 	}
 	l.Close()
 
-	out := l.RiskyTokens(lookup, time.Hour, 3, nil)
+	out := l.RiskyTokens(lookup, time.Hour, 3, 2, 10*time.Minute, nil)
 	if len(out) != 1 || out[0].Token != "tokenAtokenAtokenA" {
 		t.Fatalf("应仅 tokenA 风险（双城交替的 tokenD 不算）: %+v", out)
 	}
 	r := out[0]
-	if r.CityCount != 3 || r.Changes != 2 || r.IPs != 3 || r.Reqs != 3 || len(r.Cities) != 3 {
+	if r.CityCount != 3 || r.EffectiveCityCount != 3 || r.Changes != 5 || r.IPs != 3 || r.Reqs != 6 || len(r.Cities) != 3 {
 		t.Fatalf("tokenA 统计错误: %+v", r)
 	}
-	if got := l.RiskyTokens(lookup, time.Hour, 4, nil); len(got) != 0 {
+	if got := l.RiskyTokens(lookup, time.Hour, 4, 2, 10*time.Minute, nil); len(got) != 0 {
 		t.Fatalf("阈值4应无风险: %+v", got)
 	}
-	if got := l.RiskyTokens(lookup, time.Hour, 3, map[string]bool{"tokenAtokenAtokenA": true}); len(got) != 0 {
+	if got := l.RiskyTokens(lookup, time.Hour, 3, 2, 10*time.Minute, map[string]bool{"tokenAtokenAtokenA": true}); len(got) != 0 {
 		t.Fatalf("黑名单排除后应为空: %+v", got)
 	}
 }

@@ -728,7 +728,8 @@
               <thead>
                 <tr>
                   <th>Token</th>
-                  <th style="text-align: right">城市数</th>
+                  <th style="text-align: right">原始城市数</th>
+                  <th style="text-align: right">有效城市数</th>
                   <th style="text-align: right">切换</th>
                   <th>涉及城市</th>
                   <th style="text-align: right">IP数</th>
@@ -789,9 +790,17 @@
             </div>
             <div class="kv">
               <span
-                >风险城市数阈值（个≥）
-                <span class="hint">窗口内涉及境内城市数，境外不计</span></span
+                >风险有效城市阈值（个≥）
+                <span class="hint">推荐4城；仅大陆，过滤偶发记录</span></span
               ><input id="s_rchg" type="number" min="1" />
+            </div>
+            <div class="kv">
+              <span>每城最少请求数<span class="hint">推荐2次</span></span
+              ><input id="s_rreqs" type="number" min="1" />
+            </div>
+            <div class="kv">
+              <span>每城最短活跃跨度（分钟）<span class="hint">首末次请求间隔，推荐10分钟</span></span
+              ><input id="s_rspan" type="number" min="1" />
             </div>
             <div class="kv">
               <span>GeoCN库地址 <span class="hint">中国城市，优先查</span></span
@@ -1490,7 +1499,7 @@
         );
         const rk = await api("risky");
         $("#riskHint").textContent =
-          `${rk.window_min}分钟内涉及境内城市≥${rk.min_cities}个（境外/港澳台=代理出口，不计）` +
+          `${rk.window_min}分钟内有效大陆城市≥${rk.min_cities}个；每城≥${rk.min_city_reqs}次且跨度≥${rk.min_city_span_min}分钟（境外/港澳台不计）` +
           (rk.geo_loaded ? "" : "；GeoIP库未加载，请点下方立即更新");
         fillT(
           "#aRisk",
@@ -1500,10 +1509,14 @@
               null,
               h("td", null, tokSpan(x.token)),
               numTd(x.city_count),
+              numTd(x.effective_city_count),
               numTd(x.changes),
               h(
                 "td",
-                { class: "dim", title: (x.cities || []).join(" / ") },
+                {
+                  class: "dim",
+                  title: `有效城市：${(x.effective_cities || []).join(" / ")}`,
+                },
                 (x.cities || []).join(" / "),
               ),
               numTd(x.ips),
@@ -1520,13 +1533,15 @@
               ),
             ),
           ),
-          8,
+          9,
         );
         const st = await api("settings");
         $("#s_stok").value = st.susp_token_ips;
         $("#s_sip").value = st.susp_ip_tokens;
         $("#s_rwin").value = st.risk_window_min;
         $("#s_rchg").value = st.risk_city_changes;
+        $("#s_rreqs").value = st.risk_city_min_reqs;
+        $("#s_rspan").value = st.risk_city_min_span_min;
         $("#s_geocn").value = st.geo_cn_url;
         $("#s_geourl").value = st.geo_db_url;
         $("#s_apikey").replaceChildren(tokSpan(st.api_key || ""));
@@ -1539,6 +1554,8 @@
           susp_ip_tokens: +$("#s_sip").value,
           risk_window_min: +$("#s_rwin").value,
           risk_city_changes: +$("#s_rchg").value,
+          risk_city_min_reqs: +$("#s_rreqs").value,
+          risk_city_min_span_min: +$("#s_rspan").value,
           geo_cn_url: $("#s_geocn").value,
           geo_db_url: $("#s_geourl").value,
         });
