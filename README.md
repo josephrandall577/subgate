@@ -36,7 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/josephrandall577/subgate/main/deplo
 
 ## 风险Token API（供外部程序轮询）
 
-完整接口参考见 [API.md](API.md)（含全部后台 API）。
+完整接口参考见 [API.md](API.md)（含全部后台 API）。开发 XBoard 自动轮换插件请使用独立的 [XBoard 对接规范](XBOARD_INTEGRATION.md)，无需阅读本仓库源码。
 
 判定：时间窗内某 token 拉取 IP 涉及的**有效中国大陆城市数** ≥ 阈值。默认最近 **24 小时 ≥ 4 个有效城市**，每城须 **至少 2 次请求且首末次请求跨度 ≥ 10 分钟**，过滤偶发定位与短时重试。境外/港澳台、未知城市不计，Token 黑名单排除，不以城市切换次数判定。窗口、有效城市阈值、每城条件、库地址均在后台“审计”页可改。原始/有效城市数同时展示；基于日志实时计算，无额外状态，重启不丢。风险只是提示，不自动封禁。
 
