@@ -38,9 +38,9 @@ curl -fsSL https://raw.githubusercontent.com/josephrandall577/subgate/main/deplo
 
 完整接口参考见 [API.md](API.md)（含全部后台 API）。开发 XBoard 自动轮换插件请使用独立的 [XBoard 对接规范](XBOARD_INTEGRATION.md)，无需阅读本仓库源码。
 
-判定：时间窗内某 token 拉取 IP 涉及的**有效中国大陆城市数** ≥ 阈值。默认最近 **24 小时 ≥ 4 个有效城市**，每城须 **至少 2 次请求且首末次请求跨度 ≥ 10 分钟**，过滤偶发定位与短时重试。境外/港澳台、未知城市不计，Token 黑名单排除，不以城市切换次数判定。窗口、有效城市阈值、每城条件、库地址均在后台“审计”页可改。原始/有效城市数同时展示；基于日志实时计算，无额外状态，重启不丢。风险只是提示，不自动封禁。
+判定：时间窗内先过滤出**有效中国大陆城市**（每城至少 2 次请求且首末次请求跨度至少 10 分钟），再按真实访问时间统计相邻**跨市切换**与**跨省切换**。默认最近 **24 小时：跨市 ≥ 5 次，或跨省 ≥ 3 次** 即判为风险；满足任一条件即可。境外/港澳台、未知城市及未满足每城条件的偶发定位不参与切换计数，Token 黑名单排除。窗口、跨市/跨省阈值、每城条件和库地址均在后台“审计”页可改。原始/有效城市与省份、跨市/跨省次数同时展示；基于日志实时计算，无额外状态，重启不丢。风险只是提示，不自动封禁。
 
-旧配置升级保留已有城市阈值，自动补齐每城条件（2 次 / 10 分钟）；若原阈值为 3，可在审计页改为推荐值 4。
+旧配置升级保留已有 `risk_city_changes`，自动补齐 `risk_province_changes=3` 与每城条件（2 次 / 10 分钟）；默认推荐跨市 5 次、跨省 3 次。
 
 ```bash
 curl -H "Authorization: Bearer <api_key>" https://后台地址/<后台路径>/api/risky
@@ -59,6 +59,12 @@ curl -X POST -H "Authorization: Bearer <api_key>" -H "Content-Type: application/
 ```
 
 推荐流程：轮询 `/api/risky` → 程序侧重置 → `POST /api/risky/ack`。ack 将 token 加入 Token 黑名单（仅监控不拦截）：泄露客户端重置后仍会持续拉取旧 token，它不会自行消失，入黑名单后永久排除于风险列表与分析统计，且可在后台“Token黑名单”页观察谁还在拉取死链接；手动移除即恢复检测。不调 ack 也可：调用方自行按“token 已不存在则跳过”去重（但旧 token 会一直占着风险列表）。
+
+## XBoard 自动轮换插件
+
+仓库提供可直接上传的独立 XBoard 插件包：[dist/subgate-risk-rotation-1.2.0.zip](dist/subgate-risk-rotation-1.2.0.zip)（校验文件同名 `.sha256`）。在 XBoard 后台“插件管理”上传、安装并启用即可，无需修改 XBoard 核心源码或重新编译；数据库迁移、管理接口、侧边栏状态/任务表和自动触发均由插件注册。
+
+插件默认处于“仅记录”模式，不会修改 Token 或发送 ack。先填写 SubGate 后台 Base URL 与 API Key，核对识别出的风险任务无误后，再切换为“自动轮换并确认 ack”。完整配置与恢复机制见插件包内的 `README.md`。
 
 GeoIP 双库：[GeoCN](https://github.com/ljxi/GeoCN)（中国大陆城市级精度，优先查）+ [GeoLite2-City 镜像](https://github.com/P3TERX/GeoLite.mmdb)（境外兑底），每7天自动更新，失败保留旧库；日志页城市列为查询时实时标注，不落盘。
 

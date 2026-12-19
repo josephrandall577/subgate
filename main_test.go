@@ -234,40 +234,60 @@ func TestRiskyTokens(t *testing.T) {
 		l.Write(&LogEntry{TS: now.Add(-time.Duration(minAgo) * time.Minute), IP: ip, Token: tok})
 	}
 	lookup := func(ip string) string {
-		return map[string]string{"1.1.1.1": "中国 广东 深圳", "2.2.2.2": "中国 北京", "3.3.3.3": "中国 浙江 杭州"}[ip]
+		return map[string]string{
+			"1.1.1.1": "广东省 深圳市",
+			"2.2.2.2": "广东省 广州市",
+			"3.3.3.3": "浙江省 杭州市",
+			"4.4.4.4": "江苏省 南京市",
+		}[ip]
 	}
-	// tokA：深圳/北京/杭州 3城；tokB：深圳+未知 1城；tokC：多城但在窗口外；
-	// tokD：双城高频交替（双设备误报模式）——城市数2，不得判风险
-	add(50, "tokenAtokenAtokenA", "1.1.1.1")
-	add(40, "tokenAtokenAtokenA", "2.2.2.2")
-	add(30, "tokenAtokenAtokenA", "3.3.3.3")
-	add(20, "tokenAtokenAtokenA", "1.1.1.1")
-	add(15, "tokenAtokenAtokenA", "2.2.2.2")
-	add(10, "tokenAtokenAtokenA", "3.3.3.3")
-	add(45, "tokenBtokenBtokenB", "1.1.1.1")
-	add(35, "tokenBtokenBtokenB", "9.9.9.9")
-	add(25, "tokenBtokenBtokenB", "1.1.1.1")
-	add(600, "tokenCtokenCtokenC", "1.1.1.1")
-	add(590, "tokenCtokenCtokenC", "2.2.2.2")
-	add(580, "tokenCtokenCtokenC", "3.3.3.3")
-	for i := 0; i < 15; i++ { // 广安↔成都式乒乓
-		add(55-i*3, "tokenDtokenDtokenD", "1.1.1.1")
-		add(54-i*3, "tokenDtokenDtokenD", "2.2.2.2")
+	// tokA：深圳/南京/杭州交错拉取，跨市和跨省均触发；tokB：单城+未知；tokC：窗口外；
+	// tokD：同省双城交替 4 次，未达跨市 5 次且无跨省变化，不触发。
+	for _, e := range []struct {
+		minAgo int
+		ip     string
+		user   string
+	}{
+		{50, "1.1.1.1", "tokenAtokenAtokenA"},
+		{45, "4.4.4.4", "tokenAtokenAtokenA"},
+		{40, "3.3.3.3", "tokenAtokenAtokenA"},
+		{20, "1.1.1.1", "tokenAtokenAtokenA"},
+		{15, "4.4.4.4", "tokenAtokenAtokenA"},
+		{10, "3.3.3.3", "tokenAtokenAtokenA"},
+		{45, "1.1.1.1", "tokenBtokenBtokenB"},
+		{35, "9.9.9.9", "tokenBtokenBtokenB"},
+		{25, "1.1.1.1", "tokenBtokenBtokenB"},
+		{600, "1.1.1.1", "tokenCtokenCtokenC"},
+		{590, "2.2.2.2", "tokenCtokenCtokenC"},
+		{580, "3.3.3.3", "tokenCtokenCtokenC"},
+		{50, "1.1.1.1", "tokenDtokenDtokenD"},
+		{45, "2.2.2.2", "tokenDtokenDtokenD"},
+		{30, "1.1.1.1", "tokenDtokenDtokenD"},
+		{25, "2.2.2.2", "tokenDtokenDtokenD"},
+		{5, "1.1.1.1", "tokenDtokenDtokenD"},
+	} {
+		add(e.minAgo, e.user, e.ip)
 	}
 	l.Close()
 
-	out := l.RiskyTokens(lookup, time.Hour, 3, 2, 10*time.Minute, nil)
+	rules := RiskRules{
+		Window: time.Hour, MinCityChanges: 5, MinProvinceChanges: 3,
+		MinCityReqs: 2, MinCitySpan: 10 * time.Minute,
+	}
+	out := l.RiskyTokens(lookup, rules, nil)
 	if len(out) != 1 || out[0].Token != "tokenAtokenAtokenA" {
-		t.Fatalf("应仅 tokenA 风险（双城交替的 tokenD 不算）: %+v", out)
+		t.Fatalf("应仅 tokenA 触发风险: %+v", out)
 	}
 	r := out[0]
-	if r.CityCount != 3 || r.EffectiveCityCount != 3 || r.Changes != 5 || r.IPs != 3 || r.Reqs != 6 || len(r.Cities) != 3 {
+	if r.CityCount != 3 || r.EffectiveCityCount != 3 || r.Changes != 5 || r.ProvinceChanges != 5 || r.IPs != 3 || r.Reqs != 6 || len(r.Cities) != 3 {
 		t.Fatalf("tokenA 统计错误: %+v", r)
 	}
-	if got := l.RiskyTokens(lookup, time.Hour, 4, 2, 10*time.Minute, nil); len(got) != 0 {
-		t.Fatalf("阈值4应无风险: %+v", got)
+	rules.MinCityChanges, rules.MinProvinceChanges = 6, 6
+	if got := l.RiskyTokens(lookup, rules, nil); len(got) != 0 {
+		t.Fatalf("提高阈值后应无风险: %+v", got)
 	}
-	if got := l.RiskyTokens(lookup, time.Hour, 3, 2, 10*time.Minute, map[string]bool{"tokenAtokenAtokenA": true}); len(got) != 0 {
+	rules.MinCityChanges, rules.MinProvinceChanges = 5, 3
+	if got := l.RiskyTokens(lookup, rules, map[string]bool{"tokenAtokenAtokenA": true}); len(got) != 0 {
 		t.Fatalf("黑名单排除后应为空: %+v", got)
 	}
 }

@@ -27,31 +27,32 @@ type Entry struct {
 
 // Config 运行期可变配置（后台可改、立即热生效；监听地址类改动需重启）
 type Config struct {
-	Upstream           string   `json:"upstream"`
-	SubPath            string   `json:"sub_path"`
-	GatewayAddr        string   `json:"gateway_addr"`
-	AdminAddr          string   `json:"admin_addr"`
-	PanelTitle         string   `json:"panel_title"`
-	RealIPHeader       string   `json:"real_ip_header"`
-	TrustedProxies     []string `json:"trusted_proxies"`
-	RatePerMin         float64  `json:"rate_per_min"`
-	RateBurst          int      `json:"rate_burst"`
-	SuspTokenIPs       int      `json:"susp_token_ips"`
-	SuspIPTokens       int      `json:"susp_ip_tokens"`
-	GeoCNURL           string   `json:"geo_cn_url"`             // GeoCN 中国城市库下载地址（mmdb）
-	GeoDBURL           string   `json:"geo_db_url"`             // GeoIP 城市库下载地址（mmdb）
-	RiskWindowMin      int      `json:"risk_window_min"`        // 风险检测时间窗（分钟）
-	RiskCityChanges    int      `json:"risk_city_changes"`      // 窗口内有效城市数阈值（键名保留旧名）
-	RiskCityMinReqs    int      `json:"risk_city_min_reqs"`     // 每城最少请求数
-	RiskCityMinSpanMin int      `json:"risk_city_min_span_min"` // 每城首末次请求最短跨度（分钟）
-	LogRetainDays      int      `json:"log_retain_days"`        // 日志保留天数，过期整天文件自动删除
-	CertDomain         string   `json:"cert_domain"`
-	ASNURLTemplate     string   `json:"asn_url_template"`
-	IPWhitelist        []Entry  `json:"ip_whitelist"`
-	IPBlacklist        []Entry  `json:"ip_blacklist"`
-	UABan              []Entry  `json:"ua_ban"`
-	UAAllow            []Entry  `json:"ua_allow"`
-	TokenBlacklist     []Entry  `json:"token_blacklist"` // 语义：仅从统计中排除+监控，不拦截请求
+	Upstream            string   `json:"upstream"`
+	SubPath             string   `json:"sub_path"`
+	GatewayAddr         string   `json:"gateway_addr"`
+	AdminAddr           string   `json:"admin_addr"`
+	PanelTitle          string   `json:"panel_title"`
+	RealIPHeader        string   `json:"real_ip_header"`
+	TrustedProxies      []string `json:"trusted_proxies"`
+	RatePerMin          float64  `json:"rate_per_min"`
+	RateBurst           int      `json:"rate_burst"`
+	SuspTokenIPs        int      `json:"susp_token_ips"`
+	SuspIPTokens        int      `json:"susp_ip_tokens"`
+	GeoCNURL            string   `json:"geo_cn_url"`             // GeoCN 中国城市库下载地址（mmdb）
+	GeoDBURL            string   `json:"geo_db_url"`             // GeoIP 城市库下载地址（mmdb）
+	RiskWindowMin       int      `json:"risk_window_min"`        // 风险检测时间窗（分钟）
+	RiskCityChanges     int      `json:"risk_city_changes"`      // 有效城市间跨市切换次数阈值
+	RiskProvinceChanges int      `json:"risk_province_changes"`  // 有效城市间跨省切换次数阈值
+	RiskCityMinReqs     int      `json:"risk_city_min_reqs"`     // 每城最少请求数
+	RiskCityMinSpanMin  int      `json:"risk_city_min_span_min"` // 每城首末次请求最短跨度（分钟）
+	LogRetainDays       int      `json:"log_retain_days"`        // 日志保留天数，过期整天文件自动删除
+	CertDomain          string   `json:"cert_domain"`
+	ASNURLTemplate      string   `json:"asn_url_template"`
+	IPWhitelist         []Entry  `json:"ip_whitelist"`
+	IPBlacklist         []Entry  `json:"ip_blacklist"`
+	UABan               []Entry  `json:"ua_ban"`
+	UAAllow             []Entry  `json:"ua_allow"`
+	TokenBlacklist      []Entry  `json:"token_blacklist"` // 语义：仅从统计中排除+监控，不拦截请求
 }
 
 func (c *Config) list(name string) *[]Entry {
@@ -105,24 +106,25 @@ func randHex(n int) string {
 
 func defaultConfig() Config {
 	return Config{
-		SubPath:            "/api/v1/client/subscribe",
-		GatewayAddr:        ":18080",
-		AdminAddr:          "127.0.0.1:18081",
-		PanelTitle:         "SubGate",
-		RealIPHeader:       "CF-Connecting-IP",
-		TrustedProxies:     []string{"127.0.0.0/8", "::1/128"},
-		RatePerMin:         20,
-		RateBurst:          5,
-		SuspTokenIPs:       3,
-		SuspIPTokens:       3,
-		GeoCNURL:           defaultGeoCNURL,
-		GeoDBURL:           defaultGeoDBURL,
-		RiskWindowMin:      1440,
-		RiskCityChanges:    4,
-		RiskCityMinReqs:    2,
-		RiskCityMinSpanMin: 10,
-		LogRetainDays:      5,
-		ASNURLTemplate:     defaultASNTemplate,
+		SubPath:             "/api/v1/client/subscribe",
+		GatewayAddr:         ":18080",
+		AdminAddr:           "127.0.0.1:18081",
+		PanelTitle:          "SubGate",
+		RealIPHeader:        "CF-Connecting-IP",
+		TrustedProxies:      []string{"127.0.0.0/8", "::1/128"},
+		RatePerMin:          20,
+		RateBurst:           5,
+		SuspTokenIPs:        3,
+		SuspIPTokens:        3,
+		GeoCNURL:            defaultGeoCNURL,
+		GeoDBURL:            defaultGeoDBURL,
+		RiskWindowMin:       1440,
+		RiskCityChanges:     5,
+		RiskProvinceChanges: 3,
+		RiskCityMinReqs:     2,
+		RiskCityMinSpanMin:  10,
+		LogRetainDays:       5,
+		ASNURLTemplate:      defaultASNTemplate,
 	}
 }
 
@@ -163,6 +165,9 @@ func applyDefaults(c *Config) {
 	}
 	if c.RiskCityChanges < 1 {
 		c.RiskCityChanges = d.RiskCityChanges
+	}
+	if c.RiskProvinceChanges < 1 {
+		c.RiskProvinceChanges = d.RiskProvinceChanges
 	}
 	if c.RiskCityMinReqs < 1 {
 		c.RiskCityMinReqs = d.RiskCityMinReqs

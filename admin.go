@@ -231,20 +231,26 @@ func (a *Admin) analysis(w http.ResponseWriter, _ *http.Request) {
 	jsonOK(w, a.logger.AnalyzeToday(bl, cfg.SuspTokenIPs, cfg.SuspIPTokens))
 }
 
-// risky 风险Token：时间窗内有效境内城市数达阈。外部程序轮询后自行重置 token 并调 /api/risky/ack。
+// risky 风险Token：时间窗内有效境内城市间跨市/跨省切换次数达阈。外部程序轮询后自行重置 token 并调 /api/risky/ack。
 func (a *Admin) risky(w http.ResponseWriter, _ *http.Request) {
 	cfg := a.store.Config()
 	bl := map[string]bool{}
 	for _, e := range cfg.TokenBlacklist {
 		bl[e.Value] = true
 	}
-	toks := a.logger.RiskyTokens(a.geo.LookupCNIP, time.Duration(cfg.RiskWindowMin)*time.Minute,
-		cfg.RiskCityChanges, cfg.RiskCityMinReqs, time.Duration(cfg.RiskCityMinSpanMin)*time.Minute, bl)
+	toks := a.logger.RiskyTokens(a.geo.LookupCNIP, RiskRules{
+		Window:             time.Duration(cfg.RiskWindowMin) * time.Minute,
+		MinCityChanges:     cfg.RiskCityChanges,
+		MinProvinceChanges: cfg.RiskProvinceChanges,
+		MinCityReqs:        cfg.RiskCityMinReqs,
+		MinCitySpan:        time.Duration(cfg.RiskCityMinSpanMin) * time.Minute,
+	}, bl)
 	if toks == nil {
 		toks = []RiskyToken{}
 	}
 	jsonOK(w, map[string]any{
 		"window_min": cfg.RiskWindowMin, "min_cities": cfg.RiskCityChanges,
+		"min_city_changes": cfg.RiskCityChanges, "min_province_changes": cfg.RiskProvinceChanges,
 		"min_city_reqs": cfg.RiskCityMinReqs, "min_city_span_min": cfg.RiskCityMinSpanMin,
 		"geo_loaded": a.geo.Loaded(), "generated_at": time.Now(), "tokens": toks,
 	})
@@ -469,7 +475,8 @@ func (a *Admin) settingsGet(w http.ResponseWriter, _ *http.Request) {
 		"rate_per_min":    cfg.RatePerMin, "rate_burst": cfg.RateBurst,
 		"susp_token_ips": cfg.SuspTokenIPs, "susp_ip_tokens": cfg.SuspIPTokens,
 		"risk_window_min": cfg.RiskWindowMin, "risk_city_changes": cfg.RiskCityChanges,
-		"risk_city_min_reqs": cfg.RiskCityMinReqs, "risk_city_min_span_min": cfg.RiskCityMinSpanMin,
+		"risk_province_changes": cfg.RiskProvinceChanges,
+		"risk_city_min_reqs":    cfg.RiskCityMinReqs, "risk_city_min_span_min": cfg.RiskCityMinSpanMin,
 		"geo_cn_url": cfg.GeoCNURL, "geo_db_url": cfg.GeoDBURL, "api_key": a.store.APIKey(),
 		"log_retain_days": cfg.LogRetainDays,
 		"cert_domain":     cfg.CertDomain, "asn_url_template": cfg.ASNURLTemplate,
@@ -479,26 +486,27 @@ func (a *Admin) settingsGet(w http.ResponseWriter, _ *http.Request) {
 
 func (a *Admin) settingsPost(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Upstream           string   `json:"upstream"`
-		SubPath            string   `json:"sub_path"`
-		GatewayAddr        string   `json:"gateway_addr"`
-		AdminAddr          string   `json:"admin_addr"`
-		PanelTitle         string   `json:"panel_title"`
-		RealIPHeader       string   `json:"real_ip_header"`
-		TrustedProxies     []string `json:"trusted_proxies"`
-		RatePerMin         float64  `json:"rate_per_min"`
-		RateBurst          int      `json:"rate_burst"`
-		SuspTokenIPs       int      `json:"susp_token_ips"`
-		SuspIPTokens       int      `json:"susp_ip_tokens"`
-		RiskWindowMin      int      `json:"risk_window_min"`
-		RiskCityChanges    int      `json:"risk_city_changes"`
-		RiskCityMinReqs    *int     `json:"risk_city_min_reqs"`
-		RiskCityMinSpanMin *int     `json:"risk_city_min_span_min"`
-		GeoCNURL           string   `json:"geo_cn_url"`
-		GeoDBURL           string   `json:"geo_db_url"`
-		LogRetainDays      int      `json:"log_retain_days"`
-		CertDomain         string   `json:"cert_domain"`
-		ASNURLTemplate     string   `json:"asn_url_template"`
+		Upstream            string   `json:"upstream"`
+		SubPath             string   `json:"sub_path"`
+		GatewayAddr         string   `json:"gateway_addr"`
+		AdminAddr           string   `json:"admin_addr"`
+		PanelTitle          string   `json:"panel_title"`
+		RealIPHeader        string   `json:"real_ip_header"`
+		TrustedProxies      []string `json:"trusted_proxies"`
+		RatePerMin          float64  `json:"rate_per_min"`
+		RateBurst           int      `json:"rate_burst"`
+		SuspTokenIPs        int      `json:"susp_token_ips"`
+		SuspIPTokens        int      `json:"susp_ip_tokens"`
+		RiskWindowMin       int      `json:"risk_window_min"`
+		RiskCityChanges     int      `json:"risk_city_changes"`
+		RiskProvinceChanges *int     `json:"risk_province_changes"`
+		RiskCityMinReqs     *int     `json:"risk_city_min_reqs"`
+		RiskCityMinSpanMin  *int     `json:"risk_city_min_span_min"`
+		GeoCNURL            string   `json:"geo_cn_url"`
+		GeoDBURL            string   `json:"geo_db_url"`
+		LogRetainDays       int      `json:"log_retain_days"`
+		CertDomain          string   `json:"cert_domain"`
+		ASNURLTemplate      string   `json:"asn_url_template"`
 	}
 	if readJSON(r, &in) != nil {
 		jsonErr(w, http.StatusBadRequest, "参数错误")
@@ -523,8 +531,8 @@ func (a *Admin) settingsPost(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "限速/阈值/窗口/日志保留天数须为正数")
 		return
 	}
-	if (in.RiskCityMinReqs != nil && *in.RiskCityMinReqs < 1) || (in.RiskCityMinSpanMin != nil && *in.RiskCityMinSpanMin < 1) {
-		jsonErr(w, http.StatusBadRequest, "每城最少请求数/最短活跃跨度须为正数")
+	if (in.RiskCityMinReqs != nil && *in.RiskCityMinReqs < 1) || (in.RiskCityMinSpanMin != nil && *in.RiskCityMinSpanMin < 1) || (in.RiskProvinceChanges != nil && *in.RiskProvinceChanges < 1) {
+		jsonErr(w, http.StatusBadRequest, "每城最少请求数/最短活跃跨度/跨省切换阈值须为正数")
 		return
 	}
 	if !strings.Contains(in.GatewayAddr, ":") || !strings.Contains(in.AdminAddr, ":") {
@@ -546,6 +554,9 @@ func (a *Admin) settingsPost(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.RiskCityMinSpanMin != nil {
 			c.RiskCityMinSpanMin = *in.RiskCityMinSpanMin
+		}
+		if in.RiskProvinceChanges != nil {
+			c.RiskProvinceChanges = *in.RiskProvinceChanges
 		}
 		c.GeoCNURL, c.GeoDBURL = strings.TrimSpace(in.GeoCNURL), strings.TrimSpace(in.GeoDBURL)
 		c.LogRetainDays = in.LogRetainDays

@@ -80,15 +80,15 @@ Authorization: Bearer <api_key>
 
 ### GET /api/risky
 
-风险 Token 列表：时间窗内拉取 IP 涉及的**不同有效中国大陆城市数** ≥ 阈值的 token。默认：最近 24 小时至少 4 个有效城市，每城至少 2 次请求且首末次请求跨度至少 10 分钟。
+风险 Token 列表：时间窗内有效中国大陆城市之间的**跨市切换 ≥ 5 次，或跨省切换 ≥ 3 次**。默认最近 24 小时，每城至少 2 次请求且首末次请求跨度至少 10 分钟。
 
 **判定逻辑**
 
 1. 扫描最近 `risk_window_min` 分钟的访问日志（含被拦截请求），按 token 聚合。
 2. 每个请求的 IP 经 GeoIP 双库（GeoCN 中国大陆优先 → GeoLite2 全球兜底）解析为城市串。
-3. **仅中国大陆城市参与计数**（GeoCN 命中或 GeoLite2 国家码 CN）。客户端经常通过代理隧道更新订阅，来源是机场境外出口节点（香港/美国/新加坡等），不代表人的位置——境外与港澳台城市、城市未知（内网 IP、库未命中、仅国家/省级精度）均不参与计数。
-4. 每个大陆城市须同时满足：窗口内请求数 ≥ `risk_city_min_reqs`（默认 2），首末次请求跨度 ≥ `risk_city_min_span_min` 分钟（默认 10），才算**有效城市**。同城不同 IP 合并统计；不要求请求连续，也不代表用户一直在线。偶发定位和短时重试不计入有效城市。
-5. **有效城市数** ≥ `risk_city_changes`（默认 4）判为风险，**不是原始城市数或切换次数**。三城出行、三城持续拉取加偶发一次第四城，默认均不会触发。原始城市数及切换次数仅用于复核。
+3. **仅中国大陆城市参与判定**（GeoCN 命中或 GeoLite2 国家码 CN）。境外、港澳台、未知城市（内网 IP、库未命中、仅国家/省级精度）不参与城市、省份和切换次数计算。
+4. 每个大陆城市须同时满足：窗口内请求数 ≥ `risk_city_min_reqs`（默认 2），首末次请求跨度 ≥ `risk_city_min_span_min` 分钟（默认 10），才算**有效城市**。同城不同 IP 合并统计；偶发定位和短时重试不计入后续切换次数。
+5. 将有效城市请求按真实时间排序，逐条观察相邻访问：城市变化计一次**跨市切换**；省份变化（省份名去掉“省/市/自治区”等后缀后比较）计一次**跨省切换**。`changes` ≥ `risk_city_changes`（默认 5），或 `province_changes` ≥ `risk_province_changes`（默认 3）即判为风险，满足任一条件即可。
 6. **Token 黑名单中的 token 被排除**（这是 ack 机制的基础，见下）。
 
 无常驻状态：每次调用实时扫日志计算，重启不丢、改阈值立即生效。
@@ -104,7 +104,9 @@ curl -H "Authorization: Bearer <api_key>" http://127.0.0.1:18081/{P}/api/risky
 ```json
 {
   "window_min": 1440,
-  "min_cities": 4,
+  "min_cities": 5,
+  "min_city_changes": 5,
+  "min_province_changes": 3,
   "min_city_reqs": 2,
   "min_city_span_min": 10,
   "geo_loaded": true,
@@ -113,10 +115,15 @@ curl -H "Authorization: Bearer <api_key>" http://127.0.0.1:18081/{P}/api/risky
     {
       "token": "b67c0722c6530ed44043a106e19868d1",
       "city_count": 5,
+      "province_count": 3,
       "effective_city_count": 4,
-      "effective_cities": ["广东省 深圳市", "河南省 郑州市", "上海市", "浙江省 杭州市"],
-      "changes": 17,
-      "cities": ["广东省 深圳市", "河南省 郑州市", "上海市", "浙江省 杭州市", "江苏省 南京市"],
+      "effective_province_count": 3,
+      "changes": 5,
+      "province_changes": 3,
+      "cities": ["广东省 深圳市", "浙江省 杭州市", "江苏省 南京市", "广东省 广州市", "广东省 东莞市"],
+      "provinces": ["广东", "浙江", "江苏"],
+      "effective_cities": ["广东省 深圳市", "浙江省 杭州市", "江苏省 南京市", "广东省 广州市"],
+      "effective_provinces": ["广东", "浙江", "江苏"],
       "ips": 5,
       "reqs": 132,
       "first_ts": "2025-01-14T13:02:11.000000+08:00",
@@ -129,18 +136,25 @@ curl -H "Authorization: Bearer <api_key>" http://127.0.0.1:18081/{P}/api/risky
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `window_min` | int | 当前生效的时间窗（分钟），审计页可改，默认 1440 |
-| `min_cities` | int | 当前生效的有效城市数阈值，默认 4（配置键 `risk_city_changes`，键名保留旧名） |
+| `min_city_changes` | int | 跨市切换次数阈值，默认 5（配置键 `risk_city_changes`） |
+| `min_province_changes` | int | 跨省切换次数阈值，默认 3（配置键 `risk_province_changes`） |
+| `min_cities` | int | 兼容旧客户端的别名，值与 `min_city_changes` 相同 |
 | `min_city_reqs` | int | 每城最少请求数，默认 2 |
 | `min_city_span_min` | int | 每城首末次请求最短跨度（分钟），默认 10 |
 | `geo_loaded` | bool | 至少一个 GeoIP 库已加载。`false` 时检测处于失明状态，`tokens` 恒为空——先到审计页更新库 |
 | `generated_at` | time | 本次计算时刻 |
-| `tokens` | array | 按 `effective_city_count` 降序、token 升序；无风险时为 `[]`（不是 null） |
+| `tokens` | array | 按 `changes` 降序、`province_changes` 降序、token 升序；无风险时为 `[]`（不是 null） |
 | `tokens[].token` | string | 订阅 token 原文 |
-| `tokens[].city_count` | int | 窗口内原始不同大陆城市数（精确值，仅参考，不再作为判定依据） |
-| `tokens[].effective_city_count` | int | 满足每城请求数和跨度条件的有效城市数（**判定依据**，精确值） |
-| `tokens[].effective_cities` | array | 有效城市，按日志中首次出现顺序，最多 30 个；计数不受截断影响 |
-| `tokens[].changes` | int | 相邻境内城市切换次数（仅参考，不参与判定：双设备两地交替会刷高此值） |
-| `tokens[].cities` | array | 涉及的境内城市，按首次出现顺序去重，**最多前 30 个**（`city_count` 不受截断影响）；境外出口城市不在此列表，可在日志页城市列查看 |
+| `tokens[].city_count` | int | 窗口内原始不同大陆城市数（精确值，仅参考） |
+| `tokens[].province_count` | int | 窗口内原始不同大陆省份数（精确值，仅参考） |
+| `tokens[].effective_city_count` | int | 满足每城请求数和跨度条件的有效城市数（参考值；实际按切换次数判定） |
+| `tokens[].effective_province_count` | int | 有效城市覆盖到的省份数（参考值） |
+| `tokens[].changes` | int | 有效城市请求按时间排序后的相邻跨市切换次数（**判定依据**） |
+| `tokens[].province_changes` | int | 有效城市请求按时间排序后的相邻跨省切换次数（**判定依据**） |
+| `tokens[].cities` | array | 涉及的境内城市，按时间顺序去重，**最多前 30 个**（`city_count` 不受截断影响） |
+| `tokens[].provinces` | array | 涉及的境内省份（去掉行政级别后缀），按时间顺序去重，最多 30 个 |
+| `tokens[].effective_cities` | array | 有效城市，按时间顺序去重，最多 30 个；计数不受截断影响 |
+| `tokens[].effective_provinces` | array | 有效城市覆盖的省份，按时间顺序去重，最多 30 个 |
 | `tokens[].ips` | int | 窗口内独立 IP 数 |
 | `tokens[].reqs` | int | 窗口内请求总数 |
 | `tokens[].first_ts` / `last_ts` | time | 窗口内该 token 首末次请求时间 |
@@ -216,7 +230,7 @@ def poll():
 
 - 轮询间隔任意（分钟级即可），无需 ≤ 时间窗——ack 后不依赖窗口滑出。
 - 面板侧"token 已不存在"应视为处理成功并照常 ack（可能是用户自己已换 token）。
-- 阈值调优：默认「24 小时 / 4 个有效城市 / 每城至少 2 次且跨度至少 10 分钟」，过滤三城出行、偶发城市和短时重试。仍有误报时可提高有效城市阈值或每城条件；代价是更容易漏掉低频、短时和三城共享。结合 `city_count` / `effective_city_count` / `effective_cities` / `ips` / `reqs` 人工复核后再重置，风险提示不自动封禁。
+- 阈值调优：默认「24 小时 / 跨市 5 次或跨省 3 次 / 每城至少 2 次且跨度至少 10 分钟」。仍有误报时可提高切换阈值或每城条件；代价是更容易漏掉低频共享。结合 `changes` / `province_changes` / `effective_cities` / `effective_provinces` / `ips` / `reqs` 人工复核后再重置，风险提示不自动封禁。
 
 ---
 
@@ -390,7 +404,7 @@ def poll():
   "trusted_proxies": ["127.0.0.0/8", "::1/128"],
   "rate_per_min": 20, "rate_burst": 5,
   "susp_token_ips": 3, "susp_ip_tokens": 3,
-  "risk_window_min": 1440, "risk_city_changes": 4,
+  "risk_window_min": 1440, "risk_city_changes": 5, "risk_province_changes": 3,
   "risk_city_min_reqs": 2, "risk_city_min_span_min": 10,
   "geo_cn_url": "https://github.com/ljxi/GeoCN/releases/latest/download/GeoCN.mmdb",
   "geo_db_url": "https://github.com/P3TERX/GeoLite.mmdb/releases/latest/download/GeoLite2-City.mmdb",
@@ -403,17 +417,17 @@ def poll():
 }
 ```
 
-注：`risk_city_changes` 语义为“窗口内有效城市数阈值”，键名保留旧名。旧配置升级仅补齐缺失的新参数（每城 2 次、跨度 10 分钟），已有城市阈值不覆盖；原为 3 的部署可在审计页手动改为推荐值 4。
+注：`risk_city_changes` 为有效城市间跨市切换次数阈值，`risk_province_changes` 为跨省切换次数阈值。旧配置升级保留已有 `risk_city_changes`，自动补齐缺失的 `risk_province_changes=3` 与每城条件（2 次 / 10 分钟）；新安装默认为跨市 5 次、跨省 3 次。
 
 #### POST /api/settings
 
-**整体替换而非增量**：必须回传全部字段（拿 GET 结果改后回传）。`user`/`panel_path`/`api_key` 为只读展示，不在 POST 字段内。为兼容旧客户端，新增的 `risk_city_min_reqs` / `risk_city_min_span_min` 缺失或为 null 时保留现值；显式提交时须为正整数。
+**整体替换而非增量**：必须回传全部字段（拿 GET 结果改后回传）。`user`/`panel_path`/`api_key` 为只读展示，不在 POST 字段内。为兼容旧客户端，`risk_city_min_reqs` / `risk_city_min_span_min` / `risk_province_changes` 缺失或为 null 时保留现值；显式提交时须为正整数。
 
 校验规则（不过 → 400）：
 
 - `upstream` 须为 `http(s)://host[:port]`；`sub_path` 须以 `/` 开头
 - `trusted_proxies` 每项须为合法 IP/CIDR
-- `rate_per_min` > 0；`rate_burst`、`susp_token_ips`、`susp_ip_tokens`、`risk_window_min`、`risk_city_changes`、`risk_city_min_reqs`、`risk_city_min_span_min`、`log_retain_days` ≥ 1
+- `rate_per_min` > 0；`rate_burst`、`susp_token_ips`、`susp_ip_tokens`、`risk_window_min`、`risk_city_changes`、`risk_province_changes`、`risk_city_min_reqs`、`risk_city_min_span_min`、`log_retain_days` ≥ 1
 - `gateway_addr`/`admin_addr` 须含 `:`
 
 响应：`{"ok":true,"restart_needed":false}`。`restart_needed=true` 表示监听地址有改动，需重启进程；其余改动立即热生效。

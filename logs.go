@@ -344,23 +344,38 @@ func (l *Logger) AnalyzeToday(tokenBL map[string]bool, tokenIPThresh, ipTokenThr
 }
 
 type RiskyToken struct {
-	Token              string    `json:"token"`
-	CityCount          int       `json:"city_count"`           // 窗口内原始不同境内城市数
-	EffectiveCityCount int       `json:"effective_city_count"` // 有效城市数（判定依据）
-	EffectiveCities    []string  `json:"effective_cities"`     // 有效城市，按首次出现顺序，最多30个
-	Changes            int       `json:"changes"`              // 相邻变化次数（仅参考：双设备交替会刷高此值）
-	Cities             []string  `json:"cities"`               // 涉及城市（按首次出现顺序去重，最多30个）
-	IPs                int       `json:"ips"`
-	Reqs               int       `json:"reqs"`
-	FirstTS            time.Time `json:"first_ts"`
-	LastTS             time.Time `json:"last_ts"`
+	Token                  string    `json:"token"`
+	CityCount              int       `json:"city_count"`               // 窗口内原始不同境内城市数
+	ProvinceCount          int       `json:"province_count"`           // 窗口内原始不同境内省份数
+	EffectiveCityCount     int       `json:"effective_city_count"`     // 达到每城请求/跨度条件的城市数（参考）
+	EffectiveProvinceCount int       `json:"effective_province_count"` // 有效城市覆盖到的省份数（参考）
+	Changes                int       `json:"changes"`                  // 有效城市间相邻跨市切换次数（判定依据）
+	ProvinceChanges        int       `json:"province_changes"`         // 有效城市间相邻跨省切换次数（判定依据）
+	Cities                 []string  `json:"cities"`                   // 原始城市，按时间顺序去重，最多30个
+	Provinces              []string  `json:"provinces"`                // 原始省份，按时间顺序去重，最多30个
+	EffectiveCities        []string  `json:"effective_cities"`         // 有效城市，按时间顺序去重，最多30个
+	EffectiveProvinces     []string  `json:"effective_provinces"`      // 有效城市覆盖的省份，最多30个
+	IPs                    int       `json:"ips"`
+	Reqs                   int       `json:"reqs"`
+	FirstTS                time.Time `json:"first_ts"`
+	LastTS                 time.Time `json:"last_ts"`
 }
 
-// RiskyTokens 仅在有效境内城市数 ≥ minCities 时判为风险。
-// 每城须满足最少请求数与首末次请求跨度，过滤偶发定位和短时重试；不以切换次数判定。
+// RiskRules 定义风险判定规则。
+type RiskRules struct {
+	Window             time.Duration
+	MinCityChanges     int
+	MinProvinceChanges int
+	MinCityReqs        int
+	MinCitySpan        time.Duration
+}
+
+// RiskyTokens 在有效境内城市间按真实时间统计相邻跨市/跨省切换：
+// 跨市切换 ≥ MinCityChanges 或 跨省切换 ≥ MinProvinceChanges 判为风险。
+// 每城须先满足最少请求数与首末次请求跨度，过滤偶发定位和短时重试。
 // lookup 应只返回境内城市；未知城市不计，exclude（Token黑名单）跳过。零常驻状态。
-func (l *Logger) RiskyTokens(lookup func(ip string) string, window time.Duration, minCities, minCityReqs int, minCitySpan time.Duration, exclude map[string]bool) []RiskyToken {
-	cutoff := time.Now().Add(-window)
+func (l *Logger) RiskyTokens(lookup func(ip string) string, rules RiskRules, exclude map[string]bool) []RiskyToken {
+	cutoff := time.Now().Add(-rules.Window)
 	cutDay := cutoff.Format(dayFmt)
 	var files []string
 	for _, p := range l.files("all") { // 只读覆盖窗口的日文件
@@ -374,12 +389,17 @@ func (l *Logger) RiskyTokens(lookup func(ip string) string, window time.Duration
 		reqs        int
 		first, last time.Time
 	}
+	type visit struct {
+		ts       time.Time
+		city     string
+		province string
+		seq      int
+	}
 	type acc struct {
-		r         RiskyToken
-		ips       map[string]bool
-		cities    map[string]*cityStat
-		cityOrder []string
-		last      string
+		r      RiskyToken
+		ips    map[string]bool
+		cities map[string]*cityStat
+		events []visit
 	}
 	m := map[string]*acc{}
 	forEachEntry(files, func(e LogEntry) {
@@ -408,18 +428,12 @@ func (l *Logger) RiskyTokens(lookup func(ip string) string, window time.Duration
 		if city == "" {
 			return
 		}
-		if a.last != "" && city != a.last {
-			a.r.Changes++
-		}
-		a.last = city
+		province := provinceOfCity(city)
+		a.events = append(a.events, visit{ts: e.TS, city: city, province: province, seq: len(a.events)})
 		s := a.cities[city]
 		if s == nil {
 			s = &cityStat{first: e.TS, last: e.TS}
 			a.cities[city] = s
-			a.cityOrder = append(a.cityOrder, city)
-			if len(a.r.Cities) < 30 {
-				a.r.Cities = append(a.r.Cities, city)
-			}
 		}
 		s.reqs++
 		if e.TS.Before(s.first) {
@@ -431,28 +445,96 @@ func (l *Logger) RiskyTokens(lookup func(ip string) string, window time.Duration
 	})
 	var out []RiskyToken
 	for _, a := range m {
-		for _, city := range a.cityOrder {
-			s := a.cities[city]
-			if s.reqs >= minCityReqs && s.last.Sub(s.first) >= minCitySpan {
-				a.r.EffectiveCityCount++
-				if len(a.r.EffectiveCities) < 30 {
-					a.r.EffectiveCities = append(a.r.EffectiveCities, city)
+		sort.SliceStable(a.events, func(i, j int) bool {
+			if a.events[i].ts.Equal(a.events[j].ts) {
+				return a.events[i].seq < a.events[j].seq
+			}
+			return a.events[i].ts.Before(a.events[j].ts)
+		})
+		rawCities := map[string]bool{}
+		rawProvinces := map[string]bool{}
+		effectiveCities := map[string]bool{}
+		effectiveProvinces := map[string]bool{}
+		prevCity, prevProvince := "", ""
+		for _, v := range a.events {
+			if !rawCities[v.city] {
+				rawCities[v.city] = true
+				if len(a.r.Cities) < 30 {
+					a.r.Cities = append(a.r.Cities, v.city)
 				}
 			}
+			if v.province != "" && !rawProvinces[v.province] {
+				rawProvinces[v.province] = true
+				if len(a.r.Provinces) < 30 {
+					a.r.Provinces = append(a.r.Provinces, v.province)
+				}
+			}
+
+			s := a.cities[v.city]
+			if s == nil || s.reqs < rules.MinCityReqs || s.last.Sub(s.first) < rules.MinCitySpan {
+				continue
+			}
+			if !effectiveCities[v.city] {
+				effectiveCities[v.city] = true
+				a.r.EffectiveCityCount++
+				if len(a.r.EffectiveCities) < 30 {
+					a.r.EffectiveCities = append(a.r.EffectiveCities, v.city)
+				}
+			}
+			if v.province != "" && !effectiveProvinces[v.province] {
+				effectiveProvinces[v.province] = true
+				a.r.EffectiveProvinceCount++
+				if len(a.r.EffectiveProvinces) < 30 {
+					a.r.EffectiveProvinces = append(a.r.EffectiveProvinces, v.province)
+				}
+			}
+			if prevCity != "" {
+				if v.city != prevCity {
+					a.r.Changes++
+				}
+				if prevProvince != "" && v.province != "" && v.province != prevProvince {
+					a.r.ProvinceChanges++
+				}
+			}
+			prevCity, prevProvince = v.city, v.province
 		}
-		if a.r.EffectiveCityCount >= minCities {
-			a.r.CityCount = len(a.cities)
-			a.r.IPs = len(a.ips)
+		a.r.CityCount = len(a.cities)
+		a.r.ProvinceCount = len(rawProvinces)
+		a.r.IPs = len(a.ips)
+		if a.r.Changes >= rules.MinCityChanges || a.r.ProvinceChanges >= rules.MinProvinceChanges {
 			out = append(out, a.r)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].EffectiveCityCount != out[j].EffectiveCityCount {
-			return out[i].EffectiveCityCount > out[j].EffectiveCityCount
+		if out[i].Changes != out[j].Changes {
+			return out[i].Changes > out[j].Changes
+		}
+		if out[i].ProvinceChanges != out[j].ProvinceChanges {
+			return out[i].ProvinceChanges > out[j].ProvinceChanges
 		}
 		return out[i].Token < out[j].Token
 	})
 	return out
+}
+
+func provinceOfCity(city string) string {
+	parts := strings.Fields(city)
+	if len(parts) == 0 {
+		return ""
+	}
+	province := parts[0]
+	if parts[0] == "中国" {
+		if len(parts) < 2 {
+			return ""
+		}
+		province = parts[1]
+	}
+	for _, suffix := range []string{"维吾尔自治区", "壮族自治区", "回族自治区", "特别行政区", "自治区", "省", "市"} {
+		if strings.HasSuffix(province, suffix) && len(province) > len(suffix) {
+			return strings.TrimSuffix(province, suffix)
+		}
+	}
+	return province
 }
 
 // TokenStats 黑名单Token监控：今天各Token被哪些IP拉取过几次。
