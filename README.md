@@ -62,7 +62,7 @@ curl -X POST -H "Authorization: Bearer <api_key>" -H "Content-Type: application/
 
 ## XBoard 自动轮换插件
 
-仓库提供可直接上传的独立 XBoard 插件包：[dist/subgate-risk-rotation-1.2.0.zip](dist/subgate-risk-rotation-1.2.0.zip)（校验文件同名 `.sha256`）。在 XBoard 后台“插件管理”上传、安装并启用即可，无需修改 XBoard 核心源码或重新编译；数据库迁移、管理接口、侧边栏状态/任务表和自动触发均由插件注册。
+仓库提供可直接上传的独立 XBoard 插件包：[dist/subgate-risk-rotation-1.3.0.zip](dist/subgate-risk-rotation-1.3.0.zip)（校验文件同名 `.sha256`）。在 XBoard 后台“插件管理”上传、安装并启用即可，无需修改 XBoard 核心源码或重新编译；数据库迁移、管理接口、侧边栏状态/任务表和自动触发均由插件注册。
 
 插件默认处于“仅记录”模式，不会修改 Token 或发送 ack。先填写 SubGate 后台 Base URL 与 API Key，核对识别出的风险任务无误后，再切换为“自动轮换并确认 ack”。完整配置与恢复机制见插件包内的 `README.md`。
 
