@@ -32,15 +32,15 @@ func riskLookup(blocks []riskTestBlock) func(string) string {
 
 func defaultRiskRules() RiskRules {
 	return RiskRules{
-		Window:             time.Hour,
-		MinCityChanges:     5,
-		MinProvinceChanges: 3,
-		MinCityReqs:        2,
-		MinCitySpan:        10 * time.Minute,
+		Window:       time.Hour,
+		MinCities:    5,
+		MinProvinces: 3,
+		MinCityReqs:  2,
+		MinCitySpan:  10 * time.Minute,
 	}
 }
 
-func TestRiskyCityOrProvinceChanges(t *testing.T) {
+func TestRiskyEffectiveCityOrProvinceCounts(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string
 		blocks                 []riskTestBlock
@@ -52,57 +52,53 @@ func TestRiskyCityOrProvinceChanges(t *testing.T) {
 		wantEffectiveProvinces int
 	}{
 		{
-			name: "同省六城五次跨市",
+			name: "同省五个有效城市",
 			blocks: []riskTestBlock{
 				{"sz", "广东省 深圳市", 0},
 				{"gz", "广东省 广州市", 20 * time.Minute},
 				{"zh", "广东省 珠海市", 40 * time.Minute},
 				{"fs", "广东省 佛山市", 60 * time.Minute},
 				{"dg", "广东省 东莞市", 80 * time.Minute},
-				{"hz", "广东省 惠州市", 100 * time.Minute},
 			},
-			want: true, wantChanges: 5, wantProvinceChanges: 0,
-			wantCities: 6, wantProvs: 1, wantEffectiveCities: 6, wantEffectiveProvinces: 1,
+			want: true, wantChanges: 4, wantProvinceChanges: 0,
+			wantCities: 5, wantProvs: 1, wantEffectiveCities: 5, wantEffectiveProvinces: 1,
 		},
 		{
-			name: "三省三次跨省",
+			name: "三个有效省份",
 			blocks: []riskTestBlock{
 				{"sz", "广东省 深圳市", 0},
 				{"hz", "浙江省 杭州市", 20 * time.Minute},
 				{"nj", "江苏省 南京市", 40 * time.Minute},
-				{"sz", "广东省 深圳市", 60 * time.Minute},
 			},
-			want: true, wantChanges: 3, wantProvinceChanges: 3,
+			want: true, wantChanges: 2, wantProvinceChanges: 2,
 			wantCities: 3, wantProvs: 3, wantEffectiveCities: 3, wantEffectiveProvinces: 3,
 		},
 		{
-			name: "乱序写入仍按真实时间计算跨省切换",
+			name: "乱序写入仍正确统计有效城市省份",
 			blocks: []riskTestBlock{
 				{"nj", "江苏省 南京市", 40 * time.Minute},
 				{"sz", "广东省 深圳市", 0},
-				{"sz", "广东省 深圳市", 60 * time.Minute},
 				{"hz", "浙江省 杭州市", 20 * time.Minute},
 			},
-			want: true, wantChanges: 3, wantProvinceChanges: 3,
+			want: true, wantChanges: 2, wantProvinceChanges: 2,
 			wantCities: 3, wantProvs: 3, wantEffectiveCities: 3, wantEffectiveProvinces: 3,
 		},
 		{
-			name: "四次跨市未达默认阈值",
+			name: "同省四个有效城市未达阈值",
 			blocks: []riskTestBlock{
 				{"a", "广东省 深圳市", 0},
 				{"b", "广东省 广州市", 20 * time.Minute},
 				{"c", "广东省 珠海市", 40 * time.Minute},
 				{"d", "广东省 佛山市", 60 * time.Minute},
-				{"e", "广东省 东莞市", 80 * time.Minute},
 			},
 			want: false,
 		},
 		{
-			name: "两次跨省未达默认阈值",
+			name: "三个有效城市仅覆盖两个省",
 			blocks: []riskTestBlock{
 				{"sz", "广东省 深圳市", 0},
+				{"gz", "广东省 广州市", 20 * time.Minute},
 				{"hz", "浙江省 杭州市", 20 * time.Minute},
-				{"nj", "江苏省 南京市", 40 * time.Minute},
 			},
 			want: false,
 		},
@@ -118,11 +114,11 @@ func TestRiskyCityOrProvinceChanges(t *testing.T) {
 				writeRiskBlock(l, base, "test-token", block)
 			}
 			got := l.RiskyTokens(riskLookup(tc.blocks), RiskRules{
-				Window:             4*time.Hour + 30*time.Minute,
-				MinCityChanges:     5,
-				MinProvinceChanges: 3,
-				MinCityReqs:        2,
-				MinCitySpan:        10 * time.Minute,
+				Window:       4*time.Hour + 30*time.Minute,
+				MinCities:    5,
+				MinProvinces: 3,
+				MinCityReqs:  2,
+				MinCitySpan:  10 * time.Minute,
 			}, nil)
 			if (len(got) == 1) != tc.want {
 				t.Fatalf("got %+v, want risky=%v", got, tc.want)
@@ -135,6 +131,57 @@ func TestRiskyCityOrProvinceChanges(t *testing.T) {
 				r.CityCount != tc.wantCities || r.ProvinceCount != tc.wantProvs ||
 				r.EffectiveCityCount != tc.wantEffectiveCities || r.EffectiveProvinceCount != tc.wantEffectiveProvinces {
 				t.Fatalf("风险统计错误: %+v", r)
+			}
+		})
+	}
+}
+
+func TestTwoCityAlternationDoesNotTrigger(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		cityA         string
+		cityB         string
+		wantProvinces int
+	}{
+		{"同省两城高频交替", "广东省 深圳市", "广东省 广州市", 1},
+		{"跨省两城高频交替", "广东省 深圳市", "浙江省 杭州市", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, err := NewLogger(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			base := time.Now().Add(-2 * time.Hour)
+			lookup := map[string]string{"a": tc.cityA, "b": tc.cityB}
+			for i := 0; i < 12; i++ {
+				ip := "a"
+				if i%2 == 1 {
+					ip = "b"
+				}
+				l.Write(&LogEntry{TS: base.Add(time.Duration(i) * time.Minute), Token: "two-city", IP: ip})
+			}
+
+			got := l.RiskyTokens(func(ip string) string { return lookup[ip] }, RiskRules{
+				Window: 3 * time.Hour, MinCities: 5, MinProvinces: 3,
+				MinCityReqs: 2, MinCitySpan: 10 * time.Minute,
+			}, nil)
+			if len(got) != 0 {
+				t.Fatalf("两个城市即使高频交替也不应触发: %+v", got)
+			}
+
+			got = l.RiskyTokens(func(ip string) string { return lookup[ip] }, RiskRules{
+				Window: 3 * time.Hour, MinCities: 2, MinProvinces: tc.wantProvinces,
+				MinCityReqs: 2, MinCitySpan: 10 * time.Minute,
+			}, nil)
+			if len(got) != 1 || got[0].EffectiveCityCount != 2 || got[0].EffectiveProvinceCount != tc.wantProvinces {
+				t.Fatalf("去重城市/省份计数错误: %+v", got)
+			}
+			if tc.wantProvinces == 1 && got[0].Changes < 5 {
+				t.Fatalf("回归用例应产生至少5次相邻跨市切换: %+v", got[0])
+			}
+			if tc.wantProvinces == 2 && got[0].ProvinceChanges < 3 {
+				t.Fatalf("回归用例应产生至少3次相邻跨省切换: %+v", got[0])
 			}
 		})
 	}
@@ -162,7 +209,7 @@ func TestRiskIgnoresIneffectiveAndUnknownLocations(t *testing.T) {
 	}
 
 	got := l.RiskyTokens(func(ip string) string { return lookup[ip] }, RiskRules{
-		Window: 2 * time.Hour, MinCityChanges: 5, MinProvinceChanges: 3,
+		Window: 2 * time.Hour, MinCities: 5, MinProvinces: 3,
 		MinCityReqs: 2, MinCitySpan: 10 * time.Minute,
 	}, nil)
 	if len(got) != 0 {
@@ -188,7 +235,7 @@ func TestRiskPerCityMinimumsStillApply(t *testing.T) {
 		l.Write(&LogEntry{TS: base.Add(block.start + 10*time.Minute - time.Nanosecond), Token: "token", IP: block.ip})
 	}
 	rules := RiskRules{
-		Window: 2*time.Hour + 30*time.Minute, MinCityChanges: 5, MinProvinceChanges: 3,
+		Window: 2*time.Hour + 30*time.Minute, MinCities: 5, MinProvinces: 3,
 		MinCityReqs: 2, MinCitySpan: 10 * time.Minute,
 	}
 	if got := l.RiskyTokens(riskLookup(blocks), rules, nil); len(got) != 0 {
@@ -347,17 +394,16 @@ func TestRiskSettingsAndAPI(t *testing.T) {
 	w := httptest.NewRecorder()
 	ad.risky(w, httptest.NewRequest("GET", "/", nil))
 	var result struct {
-		MinCities          int          `json:"min_cities"`
-		MinCityChanges     int          `json:"min_city_changes"`
-		MinProvinceChanges int          `json:"min_province_changes"`
-		MinReqs            int          `json:"min_city_reqs"`
-		MinSpan            int          `json:"min_city_span_min"`
-		Tokens             []RiskyToken `json:"tokens"`
+		MinCities    int          `json:"min_cities"`
+		MinProvinces int          `json:"min_provinces"`
+		MinReqs      int          `json:"min_city_reqs"`
+		MinSpan      int          `json:"min_city_span_min"`
+		Tokens       []RiskyToken `json:"tokens"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.MinCities != 5 || result.MinCityChanges != 5 || result.MinProvinceChanges != 4 || result.MinReqs != 3 || result.MinSpan != 15 || result.Tokens == nil {
+	if result.MinCities != 5 || result.MinProvinces != 4 || result.MinReqs != 3 || result.MinSpan != 15 || result.Tokens == nil {
 		t.Fatalf("风险 API 口径错误: %s", w.Body.String())
 	}
 }

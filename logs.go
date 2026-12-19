@@ -347,10 +347,10 @@ type RiskyToken struct {
 	Token                  string    `json:"token"`
 	CityCount              int       `json:"city_count"`               // 窗口内原始不同境内城市数
 	ProvinceCount          int       `json:"province_count"`           // 窗口内原始不同境内省份数
-	EffectiveCityCount     int       `json:"effective_city_count"`     // 达到每城请求/跨度条件的城市数（参考）
-	EffectiveProvinceCount int       `json:"effective_province_count"` // 有效城市覆盖到的省份数（参考）
-	Changes                int       `json:"changes"`                  // 有效城市间相邻跨市切换次数（判定依据）
-	ProvinceChanges        int       `json:"province_changes"`         // 有效城市间相邻跨省切换次数（判定依据）
+	EffectiveCityCount     int       `json:"effective_city_count"`     // 达到每城请求/跨度条件的去重城市数（判定依据）
+	EffectiveProvinceCount int       `json:"effective_province_count"` // 有效城市覆盖到的去重省份数（判定依据）
+	Changes                int       `json:"changes"`                  // 有效城市间相邻跨市切换次数（仅参考）
+	ProvinceChanges        int       `json:"province_changes"`         // 有效城市间相邻跨省切换次数（仅参考）
 	Cities                 []string  `json:"cities"`                   // 原始城市，按时间顺序去重，最多30个
 	Provinces              []string  `json:"provinces"`                // 原始省份，按时间顺序去重，最多30个
 	EffectiveCities        []string  `json:"effective_cities"`         // 有效城市，按时间顺序去重，最多30个
@@ -363,16 +363,17 @@ type RiskyToken struct {
 
 // RiskRules 定义风险判定规则。
 type RiskRules struct {
-	Window             time.Duration
-	MinCityChanges     int
-	MinProvinceChanges int
-	MinCityReqs        int
-	MinCitySpan        time.Duration
+	Window       time.Duration
+	MinCities    int
+	MinProvinces int
+	MinCityReqs  int
+	MinCitySpan  time.Duration
 }
 
-// RiskyTokens 在有效境内城市间按真实时间统计相邻跨市/跨省切换：
-// 跨市切换 ≥ MinCityChanges 或 跨省切换 ≥ MinProvinceChanges 判为风险。
-// 每城须先满足最少请求数与首末次请求跨度，过滤偶发定位和短时重试。
+// RiskyTokens 在有效境内城市中按去重口径判定：
+// 有效城市数 ≥ MinCities 或有效省份数 ≥ MinProvinces 判为风险。
+// 每城须先满足最少请求数与首末次请求跨度，过滤偶发定位和短时重试；
+// 相邻切换次数仅作为展示参考，不单独触发，避免两地交替造成误报。
 // lookup 应只返回境内城市；未知城市不计，exclude（Token黑名单）跳过。零常驻状态。
 func (l *Logger) RiskyTokens(lookup func(ip string) string, rules RiskRules, exclude map[string]bool) []RiskyToken {
 	cutoff := time.Now().Add(-rules.Window)
@@ -501,16 +502,16 @@ func (l *Logger) RiskyTokens(lookup func(ip string) string, rules RiskRules, exc
 		a.r.CityCount = len(a.cities)
 		a.r.ProvinceCount = len(rawProvinces)
 		a.r.IPs = len(a.ips)
-		if a.r.Changes >= rules.MinCityChanges || a.r.ProvinceChanges >= rules.MinProvinceChanges {
+		if a.r.EffectiveCityCount >= rules.MinCities || a.r.EffectiveProvinceCount >= rules.MinProvinces {
 			out = append(out, a.r)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].Changes != out[j].Changes {
-			return out[i].Changes > out[j].Changes
+		if out[i].EffectiveCityCount != out[j].EffectiveCityCount {
+			return out[i].EffectiveCityCount > out[j].EffectiveCityCount
 		}
-		if out[i].ProvinceChanges != out[j].ProvinceChanges {
-			return out[i].ProvinceChanges > out[j].ProvinceChanges
+		if out[i].EffectiveProvinceCount != out[j].EffectiveProvinceCount {
+			return out[i].EffectiveProvinceCount > out[j].EffectiveProvinceCount
 		}
 		return out[i].Token < out[j].Token
 	})

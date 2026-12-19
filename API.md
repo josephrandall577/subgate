@@ -80,16 +80,17 @@ Authorization: Bearer <api_key>
 
 ### GET /api/risky
 
-风险 Token 列表：时间窗内有效中国大陆城市之间的**跨市切换 ≥ 5 次，或跨省切换 ≥ 3 次**。默认最近 24 小时，每城至少 2 次请求且首末次请求跨度至少 10 分钟。
+风险 Token 列表：时间窗内去重后的**有效中国大陆城市数 ≥ 5 个，或有效省份数 ≥ 3 个**。默认最近 24 小时，每城至少 2 次请求且首末次请求跨度至少 10 分钟。
 
 **判定逻辑**
 
 1. 扫描最近 `risk_window_min` 分钟的访问日志（含被拦截请求），按 token 聚合。
 2. 每个请求的 IP 经 GeoIP 双库（GeoCN 中国大陆优先 → GeoLite2 全球兜底）解析为城市串。
-3. **仅中国大陆城市参与判定**（GeoCN 命中或 GeoLite2 国家码 CN）。境外、港澳台、未知城市（内网 IP、库未命中、仅国家/省级精度）不参与城市、省份和切换次数计算。
-4. 每个大陆城市须同时满足：窗口内请求数 ≥ `risk_city_min_reqs`（默认 2），首末次请求跨度 ≥ `risk_city_min_span_min` 分钟（默认 10），才算**有效城市**。同城不同 IP 合并统计；偶发定位和短时重试不计入后续切换次数。
-5. 将有效城市请求按真实时间排序，逐条观察相邻访问：城市变化计一次**跨市切换**；省份变化（省份名去掉“省/市/自治区”等后缀后比较）计一次**跨省切换**。`changes` ≥ `risk_city_changes`（默认 5），或 `province_changes` ≥ `risk_province_changes`（默认 3）即判为风险，满足任一条件即可。
-6. **Token 黑名单中的 token 被排除**（这是 ack 机制的基础，见下）。
+3. **仅中国大陆城市参与判定**（GeoCN 命中或 GeoLite2 国家码 CN）。境外、港澳台、未知城市（内网 IP、库未命中、仅国家/省级精度）不参与城市和省份统计。
+4. 每个大陆城市须同时满足：窗口内请求数 ≥ `risk_city_min_reqs`（默认 2），首末次请求跨度 ≥ `risk_city_min_span_min` 分钟（默认 10），才算**有效城市**。同城不同 IP 合并统计；偶发定位和短时重试不计入有效城市。
+5. 对有效城市按去重口径统计：`effective_city_count` ≥ `risk_city_changes`（默认 5），或 `effective_province_count` ≥ `risk_province_changes`（默认 3）即判为风险，满足任一条件即可。省份名去掉“省/市/自治区”等后缀后比较。
+6. 有效城市请求按真实时间排序后的相邻切换次数 `changes`、`province_changes` 仅供参考，不参与判定；两城来回交替不会因切换次数增加而误报。
+7. **Token 黑名单中的 token 被排除**（这是 ack 机制的基础，见下）。
 
 无常驻状态：每次调用实时扫日志计算，重启不丢、改阈值立即生效。
 
@@ -105,8 +106,7 @@ curl -H "Authorization: Bearer <api_key>" http://127.0.0.1:18081/{P}/api/risky
 {
   "window_min": 1440,
   "min_cities": 5,
-  "min_city_changes": 5,
-  "min_province_changes": 3,
+  "min_provinces": 3,
   "min_city_reqs": 2,
   "min_city_span_min": 10,
   "geo_loaded": true,
@@ -136,21 +136,20 @@ curl -H "Authorization: Bearer <api_key>" http://127.0.0.1:18081/{P}/api/risky
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `window_min` | int | 当前生效的时间窗（分钟），审计页可改，默认 1440 |
-| `min_city_changes` | int | 跨市切换次数阈值，默认 5（配置键 `risk_city_changes`） |
-| `min_province_changes` | int | 跨省切换次数阈值，默认 3（配置键 `risk_province_changes`） |
-| `min_cities` | int | 兼容旧客户端的别名，值与 `min_city_changes` 相同 |
+| `min_cities` | int | 有效城市数阈值，默认 5（配置键 `risk_city_changes`，键名保留旧名） |
+| `min_provinces` | int | 有效省份数阈值，默认 3（配置键 `risk_province_changes`） |
 | `min_city_reqs` | int | 每城最少请求数，默认 2 |
 | `min_city_span_min` | int | 每城首末次请求最短跨度（分钟），默认 10 |
 | `geo_loaded` | bool | 至少一个 GeoIP 库已加载。`false` 时检测处于失明状态，`tokens` 恒为空——先到审计页更新库 |
 | `generated_at` | time | 本次计算时刻 |
-| `tokens` | array | 按 `changes` 降序、`province_changes` 降序、token 升序；无风险时为 `[]`（不是 null） |
+| `tokens` | array | 按 `effective_city_count` 降序、`effective_province_count` 降序、token 升序；无风险时为 `[]`（不是 null） |
 | `tokens[].token` | string | 订阅 token 原文 |
 | `tokens[].city_count` | int | 窗口内原始不同大陆城市数（精确值，仅参考） |
 | `tokens[].province_count` | int | 窗口内原始不同大陆省份数（精确值，仅参考） |
-| `tokens[].effective_city_count` | int | 满足每城请求数和跨度条件的有效城市数（参考值；实际按切换次数判定） |
-| `tokens[].effective_province_count` | int | 有效城市覆盖到的省份数（参考值） |
-| `tokens[].changes` | int | 有效城市请求按时间排序后的相邻跨市切换次数（**判定依据**） |
-| `tokens[].province_changes` | int | 有效城市请求按时间排序后的相邻跨省切换次数（**判定依据**） |
+| `tokens[].effective_city_count` | int | 满足每城请求数和跨度条件的去重有效城市数（**判定依据**） |
+| `tokens[].effective_province_count` | int | 有效城市覆盖到的去重省份数（**判定依据**） |
+| `tokens[].changes` | int | 有效城市请求按时间排序后的相邻跨市切换次数（仅参考，不参与判定） |
+| `tokens[].province_changes` | int | 有效城市请求按时间排序后的相邻跨省切换次数（仅参考，不参与判定） |
 | `tokens[].cities` | array | 涉及的境内城市，按时间顺序去重，**最多前 30 个**（`city_count` 不受截断影响） |
 | `tokens[].provinces` | array | 涉及的境内省份（去掉行政级别后缀），按时间顺序去重，最多 30 个 |
 | `tokens[].effective_cities` | array | 有效城市，按时间顺序去重，最多 30 个；计数不受截断影响 |
@@ -230,7 +229,7 @@ def poll():
 
 - 轮询间隔任意（分钟级即可），无需 ≤ 时间窗——ack 后不依赖窗口滑出。
 - 面板侧"token 已不存在"应视为处理成功并照常 ack（可能是用户自己已换 token）。
-- 阈值调优：默认「24 小时 / 跨市 5 次或跨省 3 次 / 每城至少 2 次且跨度至少 10 分钟」。仍有误报时可提高切换阈值或每城条件；代价是更容易漏掉低频共享。结合 `changes` / `province_changes` / `effective_cities` / `effective_provinces` / `ips` / `reqs` 人工复核后再重置，风险提示不自动封禁。
+- 阈值调优：默认「24 小时 / 有效城市 5 个或有效省份 3 个 / 每城至少 2 次且跨度至少 10 分钟」。两城交替不会因切换次数增加而触发。仍有误报时可提高城市/省份阈值或每城条件；代价是更容易漏掉低频共享。结合 `effective_cities` / `effective_provinces` / `changes` / `province_changes` / `ips` / `reqs` 人工复核后再重置，风险提示不自动封禁。
 
 ---
 
@@ -417,7 +416,7 @@ def poll():
 }
 ```
 
-注：`risk_city_changes` 为有效城市间跨市切换次数阈值，`risk_province_changes` 为跨省切换次数阈值。旧配置升级保留已有 `risk_city_changes`，自动补齐缺失的 `risk_province_changes=3` 与每城条件（2 次 / 10 分钟）；新安装默认为跨市 5 次、跨省 3 次。
+注：`risk_city_changes` 与 `risk_province_changes` 是历史配置键名，实际语义分别为有效城市数阈值和有效省份数阈值。旧配置升级保留已有 `risk_city_changes`，自动补齐缺失的 `risk_province_changes=3` 与每城条件（2 次 / 10 分钟）；新安装默认为有效城市 5 个、有效省份 3 个。
 
 #### POST /api/settings
 

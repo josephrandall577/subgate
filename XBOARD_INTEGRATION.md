@@ -47,27 +47,27 @@ SubGate 是订阅请求网关，记录访问来源并识别疑似共享的订阅
 
 ## 3. 当前风险判定规则
 
-同一 Token 在滚动时间窗口内，有效中国大陆城市间按真实访问时间统计相邻切换：**跨市切换 ≥ 5 次，或跨省切换 ≥ 3 次**，进入风险列表。满足任一条件即可。
+同一 Token 在滚动时间窗口内，去重后的**有效中国大陆城市数 ≥ 5 个，或有效省份数 ≥ 3 个**，进入风险列表。满足任一条件即可。
 
 | 配置 | 新安装默认值 | API 返回字段 |
 |---|---:|---|
 | 时间窗口 | 1440 分钟（24 小时） | `window_min` |
-| 跨市切换阈值 | 5 次 | `min_city_changes`（兼容字段 `min_cities` 同值） |
-| 跨省切换阈值 | 3 次 | `min_province_changes` |
+| 有效城市数阈值 | 5 个 | `min_cities` |
+| 有效省份数阈值 | 3 个 | `min_provinces` |
 | 每城最少请求数 | 2 次 | `min_city_reqs` |
 | 每城首末次请求最短跨度 | 10 分钟 | `min_city_span_min` |
 
-“有效城市”须同时满足最少请求数和最短跨度。同城不同 IP 合并统计，不要求请求连续，也不表示用户持续在线；未达到条件的偶发定位不参与后续切换次数。
+“有效城市”须同时满足最少请求数和最短跨度。同城不同 IP 合并统计，不要求请求连续，也不表示用户持续在线；未达到条件的偶发定位不参与城市和省份计数。
 
-- 境外、港澳台、无法定位到城市的来源不计入城市数、省份数和切换次数。
+- 境外、港澳台、无法定位到城市的来源不计入城市数和省份数。
 - 被拦截的订阅拉取请求也参与统计，只要日志提取到了 Token。
 - Token 黑名单中的 Token 排除在风险结果之外。
-- 将有效城市请求按时间排序后，相邻事件城市不同计一次 `changes`；省份（去掉“省/市/自治区”等后缀）不同计一次 `province_changes`。
-- 原始城市数、原始省份数、有效城市数、有效省份数、IP 数和请求总数均为复核字段，不单独触发风险。
-- 默认规则下：同省 6 个有效城市依次出现产生 5 次跨市切换，会触发；跨 3 个省份并产生 3 次跨省切换也会触发；只有 4 次跨市且 0 次跨省不会触发。
+- 省份按城市串推导并去掉“省/市/自治区”等后缀去重；`effective_city_count` 与 `effective_province_count` 是判定依据。
+- `changes`（相邻跨市切换次数）和 `province_changes`（相邻跨省切换次数）仅作复核参考，不参与判定；两个城市来回交替不会因切换次数变多而触发。
+- 默认规则下：5 个有效城市或 3 个有效省份即可触发；仅 2 个有效城市或 2 个有效省份不会触发。
 - 该规则仍可能因 IP 定位问题误报，也可能漏掉同城、低频和短时共享。
 
-**插件不要硬编码 5 次跨市或 3 次跨省，也不要自行重新判定风险。** 服务端返回的 `tokens` 已按当前配置筛选。升级部署可能保留原有阈值，以响应中的 `min_city_changes`、`min_province_changes` 为准。
+**插件不要硬编码 5 城或 3 省，也不要自行重新判定风险。** 服务端返回的 `tokens` 已按当前配置筛选。升级部署可能保留原有阈值，以响应中的 `min_cities`、`min_provinces` 为准。
 
 检测每次扫描现存访问日志实时计算。日志默认保留 5 天；窗口超出日志保留范围时，缺失日志无法参与计算。`geo_loaded=true` 仅表示至少一个定位库已加载，不代表定位完整或准确。
 
@@ -131,8 +131,7 @@ curl --fail-with-body --connect-timeout 5 --max-time 30 \
 {
   "window_min": 1440,
   "min_cities": 5,
-  "min_city_changes": 5,
-  "min_province_changes": 3,
+  "min_provinces": 3,
   "min_city_reqs": 2,
   "min_city_span_min": 10,
   "geo_loaded": true,
@@ -164,9 +163,8 @@ curl --fail-with-body --connect-timeout 5 --max-time 30 \
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `window_min` | integer | 当前滚动窗口，单位分钟 |
-| `min_city_changes` | integer | 跨市切换次数阈值 |
-| `min_province_changes` | integer | 跨省切换次数阈值 |
-| `min_cities` | integer | 兼容旧客户端的别名，值与 `min_city_changes` 相同 |
+| `min_cities` | integer | 去重后的有效城市数阈值 |
+| `min_provinces` | integer | 去重后的有效省份数阈值 |
 | `min_city_reqs` | integer | 每城最少请求数 |
 | `min_city_span_min` | integer | 每城首末次请求最短跨度，单位分钟 |
 | `geo_loaded` | boolean | 至少一个 GeoIP 库是否加载；为 false 时停止本轮新风险处理并告警 |
@@ -179,17 +177,17 @@ curl --fail-with-body --connect-timeout 5 --max-time 30 \
 |---|---|---|
 | `token` | string | **旧订阅 Token 原文**；用于查找 XBoard 用户及发送 ack |
 | `city_count` / `province_count` | integer | 原始不同大陆城市数/省份数，仅供参考 |
-| `effective_city_count` | integer | 满足每城请求数与跨度的有效城市数，仅供参考；实际按切换次数判定 |
-| `effective_province_count` | integer | 有效城市覆盖的省份数，仅供参考 |
-| `changes` | integer | 有效城市请求按时间排序后的相邻跨市切换次数，是风险判定依据 |
-| `province_changes` | integer | 有效城市请求按时间排序后的相邻跨省切换次数，是风险判定依据 |
+| `effective_city_count` | integer | 满足每城请求数与跨度的去重有效城市数，是判定依据 |
+| `effective_province_count` | integer | 有效城市覆盖到的去重省份数，是判定依据 |
+| `changes` | integer | 有效城市请求按时间排序后的相邻跨市切换次数，仅供参考 |
+| `province_changes` | integer | 有效城市请求按时间排序后的相邻跨省切换次数，仅供参考 |
 | `cities` / `provinces` | string[] | 原始大陆城市/省份，按时间顺序去重，最多 30 个 |
 | `effective_cities` / `effective_provinces` | string[] | 有效城市及覆盖到的省份，按时间顺序去重，最多 30 个 |
 | `ips` | integer | 窗口内该 Token 的不同 IP 总数，包含未计入城市判断的来源 |
 | `reqs` | integer | 窗口内该 Token 的全部请求数，包含被拦截请求 |
 | `first_ts` / `last_ts` | string | 窗口内该 Token 的首末次请求时间 |
 
-排序：`changes` 降序、`province_changes` 降序，再按 Token 升序。城市/省份列表截断不影响总计数，**不要用数组长度替代计数字段**。
+排序：`effective_city_count` 降序、`effective_province_count` 降序，再按 Token 升序。城市/省份列表截断不影响总计数，**不要用数组长度替代计数字段**。
 
 ### 两类“空结果”要区分
 
@@ -199,8 +197,7 @@ curl --fail-with-body --connect-timeout 5 --max-time 30 \
 {
   "window_min": 1440,
   "min_cities": 5,
-  "min_city_changes": 5,
-  "min_province_changes": 3,
+  "min_provinces": 3,
   "min_city_reqs": 2,
   "min_city_span_min": 10,
   "geo_loaded": true,
@@ -363,7 +360,7 @@ API 处理的错误通常为：
 
 - API Key 按后台管理级机密保护，不写入前端、不记录请求头、不进入异常追踪明文。
 - Token 本身也是订阅凭据。常规日志只记录掩码或指纹；新 Token 不应出现在插件日志或监控标签中。
-- 日志建议包含任务 ID、用户内部 ID、阶段、重试次数、跨市/跨省切换次数和结果，不输出完整订阅链接。
+- 日志建议包含任务 ID、用户内部 ID、阶段、重试次数、有效城市/省份数、参考切换次数和结果，不输出完整订阅链接。
 - 持久化的敏感任务数据加密保存，限制数据库读权限，提供终态记录的保留与清理策略。
 - 重置会使用户已导入客户端的旧订阅链接失效。通知用户通过 XBoard 登录页面取得新链接，不在不安全通知渠道中发送完整新链接。
 - 推荐提供仅记录模式、手工暂停、待重试任务列表和失败告警，便于运营方控制影响范围。
@@ -387,11 +384,10 @@ API 处理的错误通常为：
 
 ## 12. 从旧判定接口升级时
 
-本文对应支持有效城市过滤与跨市/跨省切换统计的接口版本。相较旧接口：
+本文对应支持有效城市与有效省份去重计数的接口版本。相较旧接口：
 
 - `city_count` 保留为原始城市数，新增 `province_count`、`effective_province_count`、`provinces`、`effective_provinces`。
-- 判定依据改为有效城市之间的 `changes`（跨市切换次数）或 `province_changes`（跨省切换次数）。
-- 顶层新增 `min_city_changes`、`min_province_changes`；`min_cities` 保留为 `min_city_changes` 的兼容别名。
-- 新安装默认为跨市 5 次或跨省 3 次；已有部署可能保留之前配置，以响应中的实际阈值和已筛选的 `tokens` 为准。
-- 插件读取到缺少 `min_city_changes`、`min_province_changes` 或 Token 缺少 `province_changes` 的旧响应时，应明确提示版本不匹配并暂停新任务，不静默退回旧逻辑。
+- 判定依据为 `effective_city_count`（有效城市数）或 `effective_province_count`（有效省份数）；`changes`、`province_changes` 仅供复核，避免两城交替误报。
+- 顶层新增 `min_provinces`，保留 `min_cities`；新安装默认为有效城市 5 个或有效省份 3 个。已有部署可能保留之前配置，以响应中的实际阈值和已筛选的 `tokens` 为准。
+- 插件读取到缺少 `min_provinces`，或 Token 缺少 `province_count`、`effective_province_count`、`provinces`、`effective_provinces` 的旧响应时，应明确提示版本不匹配并暂停新任务，不静默退回旧逻辑。
 - 两个 HTTP 路径、Bearer 鉴权和 ack 的黑名单语义不变。

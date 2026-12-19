@@ -719,7 +719,7 @@
         <section id="v-audit" class="hidden">
           <div class="card">
             <h3 style="display: flex; align-items: center; gap: 12px">
-              风险Token（跨市 / 跨省）
+              风险Token（多城市 / 多省）
               <span class="hint" id="riskHint"></span>
               <span style="flex: 1"></span>
               <button class="mini" id="auRefresh">刷新</button>
@@ -730,8 +730,9 @@
                   <th>Token</th>
                   <th style="text-align: right">原始城市数</th>
                   <th style="text-align: right">有效城市数</th>
-                  <th style="text-align: right">跨市次数</th>
-                  <th style="text-align: right">跨省次数</th>
+                  <th style="text-align: right">原始省份数</th>
+                  <th style="text-align: right">有效省份数</th>
+                  <th style="text-align: right">切换（市/省）</th>
                   <th>涉及城市</th>
                   <th style="text-align: right">IP数</th>
                   <th style="text-align: right">请求数</th>
@@ -791,14 +792,14 @@
             </div>
             <div class="kv">
               <span
-                >跨市切换阈值（次≥）
-                <span class="hint">推荐5次；仅计有效大陆城市</span></span
+                >风险有效城市阈值（个≥）
+                <span class="hint">推荐5城；仅计有效大陆城市，按去重计数</span></span
               ><input id="s_rchg" type="number" min="1" />
             </div>
             <div class="kv">
               <span
-                >跨省切换阈值（次≥）
-                <span class="hint">推荐3次；满足跨市或跨省任一条件即告警</span></span
+                >风险有效省份阈值（个≥）
+                <span class="hint">推荐3省；满足城市或省份任一条件即告警，按去重计数</span></span
               ><input id="s_rpchg" type="number" min="1" />
             </div>
             <div class="kv">
@@ -1505,10 +1506,10 @@
           4,
         );
         const rk = await api("risky");
-        const minCityChanges = rk.min_city_changes ?? rk.min_cities;
-        const minProvinceChanges = rk.min_province_changes ?? 3;
+        const minCities = rk.min_cities;
+        const minProvinces = rk.min_provinces ?? 3;
         $("#riskHint").textContent =
-          `${rk.window_min}分钟内有效城市间跨市切换≥${minCityChanges}次或跨省切换≥${minProvinceChanges}次；每城≥${rk.min_city_reqs}次且跨度≥${rk.min_city_span_min}分钟（境外/港澳台不计）` +
+          `${rk.window_min}分钟内有效大陆城市≥${minCities}个或有效省份≥${minProvinces}个；每城≥${rk.min_city_reqs}次且跨度≥${rk.min_city_span_min}分钟（境外/港澳台不计，按去重计数）` +
           (rk.geo_loaded ? "" : "；GeoIP库未加载，请点下方立即更新");
         fillT(
           "#aRisk",
@@ -1519,8 +1520,9 @@
               h("td", null, tokSpan(x.token)),
               numTd(x.city_count),
               numTd(x.effective_city_count),
-              numTd(x.changes),
-              numTd(x.province_changes),
+              numTd(x.province_count),
+              numTd(x.effective_province_count),
+              h("td", { class: "num" }, `${x.changes}/${x.province_changes}`),
               h(
                 "td",
                 {
@@ -1543,7 +1545,7 @@
               ),
             ),
           ),
-          10,
+          11,
         );
         const st = await api("settings");
         $("#s_stok").value = st.susp_token_ips;

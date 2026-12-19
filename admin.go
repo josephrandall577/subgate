@@ -231,7 +231,7 @@ func (a *Admin) analysis(w http.ResponseWriter, _ *http.Request) {
 	jsonOK(w, a.logger.AnalyzeToday(bl, cfg.SuspTokenIPs, cfg.SuspIPTokens))
 }
 
-// risky 风险Token：时间窗内有效境内城市间跨市/跨省切换次数达阈。外部程序轮询后自行重置 token 并调 /api/risky/ack。
+// risky 风险Token：时间窗内有效境内城市数或有效省份数达阈。外部程序轮询后自行重置 token 并调 /api/risky/ack。
 func (a *Admin) risky(w http.ResponseWriter, _ *http.Request) {
 	cfg := a.store.Config()
 	bl := map[string]bool{}
@@ -239,18 +239,18 @@ func (a *Admin) risky(w http.ResponseWriter, _ *http.Request) {
 		bl[e.Value] = true
 	}
 	toks := a.logger.RiskyTokens(a.geo.LookupCNIP, RiskRules{
-		Window:             time.Duration(cfg.RiskWindowMin) * time.Minute,
-		MinCityChanges:     cfg.RiskCityChanges,
-		MinProvinceChanges: cfg.RiskProvinceChanges,
-		MinCityReqs:        cfg.RiskCityMinReqs,
-		MinCitySpan:        time.Duration(cfg.RiskCityMinSpanMin) * time.Minute,
+		Window:       time.Duration(cfg.RiskWindowMin) * time.Minute,
+		MinCities:    cfg.RiskCityChanges,
+		MinProvinces: cfg.RiskProvinceChanges,
+		MinCityReqs:  cfg.RiskCityMinReqs,
+		MinCitySpan:  time.Duration(cfg.RiskCityMinSpanMin) * time.Minute,
 	}, bl)
 	if toks == nil {
 		toks = []RiskyToken{}
 	}
 	jsonOK(w, map[string]any{
 		"window_min": cfg.RiskWindowMin, "min_cities": cfg.RiskCityChanges,
-		"min_city_changes": cfg.RiskCityChanges, "min_province_changes": cfg.RiskProvinceChanges,
+		"min_provinces": cfg.RiskProvinceChanges,
 		"min_city_reqs": cfg.RiskCityMinReqs, "min_city_span_min": cfg.RiskCityMinSpanMin,
 		"geo_loaded": a.geo.Loaded(), "generated_at": time.Now(), "tokens": toks,
 	})

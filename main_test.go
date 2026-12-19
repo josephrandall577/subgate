@@ -271,7 +271,7 @@ func TestRiskyTokens(t *testing.T) {
 	l.Close()
 
 	rules := RiskRules{
-		Window: time.Hour, MinCityChanges: 5, MinProvinceChanges: 3,
+		Window: time.Hour, MinCities: 5, MinProvinces: 3,
 		MinCityReqs: 2, MinCitySpan: 10 * time.Minute,
 	}
 	out := l.RiskyTokens(lookup, rules, nil)
@@ -282,11 +282,11 @@ func TestRiskyTokens(t *testing.T) {
 	if r.CityCount != 3 || r.EffectiveCityCount != 3 || r.Changes != 5 || r.ProvinceChanges != 5 || r.IPs != 3 || r.Reqs != 6 || len(r.Cities) != 3 {
 		t.Fatalf("tokenA 统计错误: %+v", r)
 	}
-	rules.MinCityChanges, rules.MinProvinceChanges = 6, 6
+	rules.MinCities, rules.MinProvinces = 6, 6
 	if got := l.RiskyTokens(lookup, rules, nil); len(got) != 0 {
 		t.Fatalf("提高阈值后应无风险: %+v", got)
 	}
-	rules.MinCityChanges, rules.MinProvinceChanges = 5, 3
+	rules.MinCities, rules.MinProvinces = 5, 3
 	if got := l.RiskyTokens(lookup, rules, map[string]bool{"tokenAtokenAtokenA": true}); len(got) != 0 {
 		t.Fatalf("黑名单排除后应为空: %+v", got)
 	}

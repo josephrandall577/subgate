@@ -41,8 +41,8 @@ type Config struct {
 	GeoCNURL            string   `json:"geo_cn_url"`             // GeoCN 中国城市库下载地址（mmdb）
 	GeoDBURL            string   `json:"geo_db_url"`             // GeoIP 城市库下载地址（mmdb）
 	RiskWindowMin       int      `json:"risk_window_min"`        // 风险检测时间窗（分钟）
-	RiskCityChanges     int      `json:"risk_city_changes"`      // 有效城市间跨市切换次数阈值
-	RiskProvinceChanges int      `json:"risk_province_changes"`  // 有效城市间跨省切换次数阈值
+	RiskCityChanges     int      `json:"risk_city_changes"`      // 有效城市数阈值（键名保留旧名）
+	RiskProvinceChanges int      `json:"risk_province_changes"`  // 有效省份数阈值
 	RiskCityMinReqs     int      `json:"risk_city_min_reqs"`     // 每城最少请求数
 	RiskCityMinSpanMin  int      `json:"risk_city_min_span_min"` // 每城首末次请求最短跨度（分钟）
 	LogRetainDays       int      `json:"log_retain_days"`        // 日志保留天数，过期整天文件自动删除
