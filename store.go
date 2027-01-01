@@ -150,104 +150,50 @@ func hashAPIKey(key string) string {
 }
 
 func defaultConfig() Config {
-	return Config{
-		SubPath:             "/api/v1/client/subscribe",
-		GatewayAddr:         ":18080",
-		AdminAddr:           "127.0.0.1:18081",
-		PanelTitle:          "SubGate",
-		RealIPHeader:        "CF-Connecting-IP",
-		TrustedProxies:      []string{"127.0.0.0/8", "::1/128"},
-		RatePerMin:          20,
-		RateBurst:           5,
-		SuspTokenIPs:        3,
-		SuspIPTokens:        3,
-		GeoCNURL:            defaultGeoCNURL,
-		GeoCNHash:           defaultGeoCNHash,
-		GeoDBURL:            defaultGeoDBURL,
-		GeoDBHash:           defaultGeoDBHash,
-		RiskWindowMin:       1440,
-		RiskCityChanges:     5,
-		RiskProvinceChanges: 3,
-		RiskCityMinReqs:     2,
-		RiskCityMinSpanMin:  10,
-		LogRetainDays:       5,
-		LogMaxMBPerDay:      256,
-		LogMaxTotalMB:       1024,
-		ASNURLTemplate:      defaultASNTemplate,
-	}
+	return Config{SubPath: "/api/v1/client/subscribe", GatewayAddr: ":18080", AdminAddr: "127.0.0.1:18081", PanelTitle: "SubGate", RealIPHeader: "CF-Connecting-IP", TrustedProxies: []string{"127.0.0.0/8", "::1/128"}, RatePerMin: 20, RateBurst: 5, SuspTokenIPs: 3, SuspIPTokens: 3, GeoCNURL: defaultGeoCNURL, GeoCNHash: defaultGeoCNHash, GeoDBURL: defaultGeoDBURL, GeoDBHash: defaultGeoDBHash, RiskWindowMin: 1440, RiskCityChanges: 5, RiskProvinceChanges: 3, RiskCityMinReqs: 2, RiskCityMinSpanMin: 10, LogRetainDays: 5, LogMaxMBPerDay: 256, LogMaxTotalMB: 1024, ASNURLTemplate: defaultASNTemplate}
 }
 
 func applyDefaults(c *Config) {
 	d := defaultConfig()
-	if c.SubPath == "" {
-		c.SubPath = d.SubPath
+	cnHashEmpty, dbHashEmpty := c.GeoCNHash == "", c.GeoDBHash == ""
+	cnCustom := c.GeoCNURL != "" && c.GeoCNURL != legacyDefaultGeoCNURL && c.GeoCNURL != d.GeoCNURL
+	dbCustom := c.GeoDBURL != "" && c.GeoDBURL != legacyDefaultGeoDBURL && c.GeoDBURL != d.GeoDBURL
+	rv, dv := reflect.ValueOf(c).Elem(), reflect.ValueOf(d)
+	for i := 0; i < rv.NumField(); i++ {
+		f := rv.Field(i)
+		switch f.Kind() {
+		case reflect.String:
+			if f.Len() == 0 {
+				f.SetString(dv.Field(i).String())
+			}
+		case reflect.Int, reflect.Int64:
+			if f.Int() < 1 {
+				f.SetInt(dv.Field(i).Int())
+			}
+		case reflect.Float64:
+			if f.Float() <= 0 {
+				f.SetFloat(dv.Field(i).Float())
+			}
+		}
 	}
 	c.SubPath = normalizeSubPath(c.SubPath)
-	if c.GatewayAddr == "" {
-		c.GatewayAddr = d.GatewayAddr
-	}
-	if c.AdminAddr == "" {
-		c.AdminAddr = d.AdminAddr
-	}
-	if c.PanelTitle == "" {
-		c.PanelTitle = d.PanelTitle
-	}
-	if c.RatePerMin <= 0 {
-		c.RatePerMin = d.RatePerMin
-	}
-	if c.RateBurst <= 0 {
-		c.RateBurst = d.RateBurst
-	}
-	if c.SuspTokenIPs < 1 {
-		c.SuspTokenIPs = d.SuspTokenIPs
-	}
-	if c.SuspIPTokens < 1 {
-		c.SuspIPTokens = d.SuspIPTokens
-	}
-	if c.GeoCNURL == "" || c.GeoCNURL == legacyDefaultGeoCNURL {
+	if c.GeoCNURL == legacyDefaultGeoCNURL {
 		c.GeoCNURL = d.GeoCNURL
-		if c.GeoCNHash == "" {
-			c.GeoCNHash = d.GeoCNHash
-		}
 	}
-	if c.GeoDBURL == "" || c.GeoDBURL == legacyDefaultGeoDBURL {
+	if c.GeoDBURL == legacyDefaultGeoDBURL {
 		c.GeoDBURL = d.GeoDBURL
-		if c.GeoDBHash == "" {
-			c.GeoDBHash = d.GeoDBHash
-		}
 	}
-	if c.GeoCNHash == "" && c.GeoCNURL == d.GeoCNURL {
-		c.GeoCNHash = d.GeoCNHash
+	if cnCustom && cnHashEmpty || c.GeoCNURL == legacyDefaultGeoCNURL && cnHashEmpty {
+		c.GeoCNHash = ""
 	}
-	if c.GeoDBHash == "" && c.GeoDBURL == d.GeoDBURL {
-		c.GeoDBHash = d.GeoDBHash
+	if dbCustom && dbHashEmpty || c.GeoDBURL == legacyDefaultGeoDBURL && dbHashEmpty {
+		c.GeoDBHash = ""
 	}
-	if c.RiskWindowMin < 1 {
-		c.RiskWindowMin = d.RiskWindowMin
-	}
-	if c.RiskCityChanges < 1 {
-		c.RiskCityChanges = d.RiskCityChanges
-	}
-	if c.RiskProvinceChanges < 1 {
-		c.RiskProvinceChanges = d.RiskProvinceChanges
-	}
-	if c.RiskCityMinReqs < 1 {
-		c.RiskCityMinReqs = d.RiskCityMinReqs
-	}
-	if c.RiskCityMinSpanMin < 1 {
-		c.RiskCityMinSpanMin = d.RiskCityMinSpanMin
-	}
-	if c.LogRetainDays < 1 {
-		c.LogRetainDays = d.LogRetainDays
-	}
-	if c.LogMaxMBPerDay < 1 {
-		c.LogMaxMBPerDay = d.LogMaxMBPerDay
+	if c.ASNURLTemplate == legacyDefaultASNTemplate {
+		c.ASNURLTemplate = d.ASNURLTemplate
 	}
 	if c.LogMaxTotalMB < c.LogMaxMBPerDay {
 		c.LogMaxTotalMB = d.LogMaxTotalMB
-	}
-	if c.ASNURLTemplate == "" || c.ASNURLTemplate == legacyDefaultASNTemplate {
-		c.ASNURLTemplate = d.ASNURLTemplate
 	}
 }
 
@@ -258,33 +204,24 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	tmp := f.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmp)
-		}
-	}()
-	if err := f.Chmod(perm); err != nil {
-		_ = f.Close()
+	if err = f.Chmod(perm); err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	cleanup = false
 	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync() // 部分平台不支持目录 fsync；数据文件已经 fsync。
+		_ = d.Sync()
 		_ = d.Close()
 	}
 	return nil
@@ -298,8 +235,8 @@ func writeJSONFile(path string, v any) error {
 	return atomicWriteFile(path, append(b, '\n'), 0o600)
 }
 
-// writeSecrets 写入部署期机密；pass/panel 为空则随机生成。
-func writeSecrets(dir, user, pass, panel string) (Secrets, error) {
+// writeSecrets 写入部署期机密；pass/panel 为空则随机生成。返回的 API Key 明文仅供调用方展示一次。
+func writeSecrets(dir, user, pass, panel string) (Secrets, string, error) {
 	if user == "" {
 		user = "admin"
 	}
@@ -312,21 +249,17 @@ func writeSecrets(dir, user, pass, panel string) (Secrets, error) {
 	}
 	h, err := bcrypt.GenerateFromPassword([]byte(pass), bcrypt.DefaultCost)
 	if err != nil {
-		return Secrets{}, err
+		return Secrets{}, "", err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return Secrets{}, err
+		return Secrets{}, "", err
 	}
-	key := "sg_" + randHex(8) + "_" + randHex(32)
-	now := time.Now().UTC()
-	sec := Secrets{
-		User: user, PassHash: string(h), PanelPath: panel,
-		APIKeys: []APIKeyRecord{{
-			ID: randHex(8), Name: "default", Hash: hashAPIKey(key),
-			Scopes: []string{ScopeRiskyRead, ScopeRiskyAck}, CreatedAt: now,
-		}},
+	key, rec, _ := newAPIKey("default", []string{ScopeRiskyRead, ScopeRiskyAck})
+	sec := Secrets{User: user, PassHash: string(h), PanelPath: panel, APIKeys: []APIKeyRecord{rec}}
+	if err := writeJSONFile(filepath.Join(dir, "secrets.json"), sec); err != nil {
+		return Secrets{}, "", err
 	}
-	return sec, writeJSONFile(filepath.Join(dir, "secrets.json"), sec)
+	return sec, key, nil
 }
 
 func cloneConfig(c Config) Config {
@@ -352,8 +285,19 @@ func cloneSecrets(s Secrets) Secrets {
 }
 
 func LoadStore(dir string) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
+	return loadStore(dir, true)
+}
+
+// LoadStoreReadOnly 加载配置与机密快照，不创建目录、不补写默认值，也不迁移或重写磁盘文件。
+func LoadStoreReadOnly(dir string) (*Store, error) {
+	return loadStore(dir, false)
+}
+
+func loadStore(dir string, persist bool) (*Store, error) {
+	if persist {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
 	}
 	s := &Store{dir: dir}
 
@@ -366,6 +310,8 @@ func LoadStore(dir string) (*Store, error) {
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
+	} else if !persist {
+		return nil, fmt.Errorf("config.json 不存在")
 	} else {
 		s.cfg = defaultConfig()
 	}
@@ -374,7 +320,7 @@ func LoadStore(dir string) (*Store, error) {
 	if err := validateConfig(&s.cfg); err != nil {
 		return nil, fmt.Errorf("config.json 校验失败: %w", err)
 	}
-	if !configExists || !reflect.DeepEqual(beforeDefaults, s.cfg) {
+	if persist && (!configExists || !reflect.DeepEqual(beforeDefaults, s.cfg)) {
 		if err := writeJSONFile(cp, s.cfg); err != nil {
 			return nil, err
 		}
@@ -388,14 +334,16 @@ func LoadStore(dir string) (*Store, error) {
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
+	} else if !persist {
+		return nil, fmt.Errorf("secrets.json 不存在")
 	} else {
 		pass := randHex(12)
-		sec, err := writeSecrets(dir, "admin", pass, "")
+		sec, key, err := writeSecrets(dir, "admin", pass, "")
 		if err != nil {
 			return nil, err
 		}
 		s.sec = sec
-		log.Printf("首次启动，已生成管理员账号 admin / %s ，后台路径 /%s/ （请立即记录）", pass, sec.PanelPath)
+		log.Printf("首次启动，已生成管理员账号 admin / %s ，后台路径 /%s/ ，默认 API Key / %s （均请立即记录；API Key 仅显示一次）", pass, sec.PanelPath, key)
 	}
 	if s.sec.APIKey != "" { // 旧版本明文 Key：迁移成哈希记录，原 Key 继续有效。
 		hash := hashAPIKey(s.sec.APIKey)
@@ -425,7 +373,7 @@ func LoadStore(dir string) (*Store, error) {
 			secretsChanged = true
 		}
 	}
-	if secretsChanged {
+	if persist && secretsChanged {
 		if err := writeJSONFile(sp, s.sec); err != nil {
 			return nil, err
 		}
@@ -541,25 +489,40 @@ func (s *Store) SecretsInfo() (user, panelPath string) {
 	return s.sec.User, s.sec.PanelPath
 }
 
+func keyMetadata(k APIKeyRecord) APIKeyMetadata {
+	m := APIKeyMetadata{ID: k.ID, Name: k.Name, Scopes: slices.Clone(k.Scopes), CreatedAt: k.CreatedAt}
+	if k.LastUsedAt != nil {
+		t := *k.LastUsedAt
+		m.LastUsedAt = &t
+	}
+	return m
+}
+
+func newAPIKey(name string, scopes []string) (string, APIKeyRecord, APIKeyMetadata) {
+	key := "sg_" + randHex(8) + "_" + randHex(32)
+	rec := APIKeyRecord{ID: randHex(8), Name: name, Hash: hashAPIKey(key), Scopes: slices.Clone(scopes), CreatedAt: time.Now().UTC()}
+	return key, rec, keyMetadata(rec)
+}
+
 func (s *Store) APIKeyMetadata() []APIKeyMetadata {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]APIKeyMetadata, 0, len(s.sec.APIKeys))
 	for _, k := range s.sec.APIKeys {
-		m := APIKeyMetadata{ID: k.ID, Name: k.Name, Scopes: slices.Clone(k.Scopes), CreatedAt: k.CreatedAt}
-		if k.LastUsedAt != nil {
-			t := *k.LastUsedAt
-			m.LastUsedAt = &t
-		}
-		out = append(out, m)
+		out = append(out, keyMetadata(k))
 	}
 	return out
 }
 
 // CheckAPIKey 兼容旧调用：任意作用域的有效 Key 都返回 true。
-func (s *Store) CheckAPIKey(k string) bool {
-	_, ok := s.AuthenticateAPIKey(k, "")
-	return ok
+func (s *Store) CheckAPIKey(k string) bool { _, ok := s.AuthenticateAPIKey(k, ""); return ok }
+
+func (s *Store) saveSecrets(next Secrets) error {
+	if err := writeJSONFile(filepath.Join(s.dir, "secrets.json"), next); err != nil {
+		return err
+	}
+	s.sec = next
+	return nil
 }
 
 // AuthenticateAPIKey 校验 Key，并可选校验作用域；成功时按分钟节流记录 last_used_at。
@@ -581,8 +544,7 @@ func (s *Store) AuthenticateAPIKey(k, scope string) (string, bool) {
 		now := time.Now().UTC()
 		if rec.LastUsedAt == nil || now.Sub(*rec.LastUsedAt) >= time.Minute {
 			rec.LastUsedAt = &now
-			next := cloneSecrets(s.sec)
-			if err := writeJSONFile(filepath.Join(s.dir, "secrets.json"), next); err != nil {
+			if err := writeJSONFile(filepath.Join(s.dir, "secrets.json"), cloneSecrets(s.sec)); err != nil {
 				if time.Now().Unix()-s.lastKeyLog.Load() > 60 {
 					s.lastKeyLog.Store(time.Now().Unix())
 					log.Printf("API Key 使用时间写盘失败: %v", err)
@@ -604,31 +566,28 @@ func (s *Store) CreateAPIKey(name string, scopes []string) (string, APIKeyMetada
 		return "", APIKeyMetadata{}, fmt.Errorf("Key 名称不能超过64个字符")
 	}
 	seen := map[string]bool{}
-	cleanScopes := make([]string, 0, len(scopes))
-	for _, sc := range scopes {
-		if sc != ScopeRiskyRead && sc != ScopeRiskyAck {
-			return "", APIKeyMetadata{}, fmt.Errorf("未知 API Key 作用域: %s", sc)
+	clean := make([]string, 0, len(scopes))
+	for _, scope := range scopes {
+		if scope != ScopeRiskyRead && scope != ScopeRiskyAck {
+			return "", APIKeyMetadata{}, fmt.Errorf("未知 API Key 作用域: %s", scope)
 		}
-		if !seen[sc] {
-			seen[sc] = true
-			cleanScopes = append(cleanScopes, sc)
+		if !seen[scope] {
+			seen[scope] = true
+			clean = append(clean, scope)
 		}
 	}
-	if len(cleanScopes) == 0 {
+	if len(clean) == 0 {
 		return "", APIKeyMetadata{}, fmt.Errorf("至少需要一个 API Key 作用域")
 	}
-	key := "sg_" + randHex(8) + "_" + randHex(32)
-	now := time.Now().UTC()
-	rec := APIKeyRecord{ID: randHex(8), Name: name, Hash: hashAPIKey(key), Scopes: cleanScopes, CreatedAt: now}
+	key, rec, meta := newAPIKey(name, clean)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := cloneSecrets(s.sec)
 	next.APIKeys = append(next.APIKeys, rec)
-	if err := writeJSONFile(filepath.Join(s.dir, "secrets.json"), next); err != nil {
+	if err := s.saveSecrets(next); err != nil {
 		return "", APIKeyMetadata{}, err
 	}
-	s.sec = next
-	return key, APIKeyMetadata{ID: rec.ID, Name: rec.Name, Scopes: slices.Clone(rec.Scopes), CreatedAt: rec.CreatedAt}, nil
+	return key, meta, nil
 }
 
 // RevokeAPIKey 撤销指定 Key；返回是否实际删除。
@@ -636,44 +595,33 @@ func (s *Store) RevokeAPIKey(id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := cloneSecrets(s.sec)
-	out := next.APIKeys[:0]
-	removed := false
+	kept := next.APIKeys[:0]
 	for _, k := range next.APIKeys {
-		if k.ID == id {
-			removed = true
-			continue
+		if k.ID != id {
+			kept = append(kept, k)
 		}
-		out = append(out, k)
 	}
-	next.APIKeys = out
-	if !removed {
+	if len(kept) == len(next.APIKeys) {
 		return false, nil
 	}
-	if err := writeJSONFile(filepath.Join(s.dir, "secrets.json"), next); err != nil {
+	next.APIKeys = kept
+	if err := s.saveSecrets(next); err != nil {
 		return false, err
 	}
-	s.sec = next
 	return true, nil
 }
 
 // RotateDefaultAPIKey 撤销全部旧 Key 并生成拥有读写作用域的新默认 Key，明文只返回一次。
 func (s *Store) RotateDefaultAPIKey() (string, APIKeyMetadata, error) {
-	key := "sg_" + randHex(8) + "_" + randHex(32)
-	now := time.Now().UTC()
-	rec := APIKeyRecord{
-		ID: randHex(8), Name: "default", Hash: hashAPIKey(key),
-		Scopes: []string{ScopeRiskyRead, ScopeRiskyAck}, CreatedAt: now,
-	}
+	key, rec, meta := newAPIKey("default", []string{ScopeRiskyRead, ScopeRiskyAck})
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := cloneSecrets(s.sec)
-	next.APIKeys = []APIKeyRecord{rec}
-	next.APIKey = ""
-	if err := writeJSONFile(filepath.Join(s.dir, "secrets.json"), next); err != nil {
+	next.APIKeys, next.APIKey = []APIKeyRecord{rec}, ""
+	if err := s.saveSecrets(next); err != nil {
 		return "", APIKeyMetadata{}, err
 	}
-	s.sec = next
-	return key, APIKeyMetadata{ID: rec.ID, Name: rec.Name, Scopes: slices.Clone(rec.Scopes), CreatedAt: rec.CreatedAt}, nil
+	return key, meta, nil
 }
 
 func (s *Store) CheckLogin(user, pass string) bool {
@@ -693,11 +641,6 @@ func (s *Store) SetCredentials(user, pass string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := cloneSecrets(s.sec)
-	next.User = user
-	next.PassHash = string(h)
-	if err := writeJSONFile(filepath.Join(s.dir, "secrets.json"), next); err != nil {
-		return err
-	}
-	s.sec = next
-	return nil
+	next.User, next.PassHash = user, string(h)
+	return s.saveSecrets(next)
 }

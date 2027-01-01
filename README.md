@@ -11,11 +11,11 @@ curl -fsSL https://raw.githubusercontent.com/josephrandall577/subgate/main/deplo
 ```
 
 源码默认落在 `~/subgate`（可用 `SUBGATE_DIR=/opt/subgate` 覆盖；`SUBGATE_REF` 指定分支/标签；`SUBGATE_EXPECTED_COMMIT` 可校验完整提交号）。更新会拒绝覆盖有未提交改动的已跟踪文件。
-随机管理员密码与后台路径打印在末尾并存入 `data/deploy-info.txt`。
+随机管理员密码与后台路径打印在末尾并存入 `data/deploy-info.txt`。首次安装还会打印一次默认 API Key 明文（服务端只保存 SHA-256 指纹）；请立即记录，遗失后可在后台“审计”页轮换。
 
 后续更新：`cd ~/subgate && ./update.sh`（拉新代码→构建候选镜像→备份配置→切换→真实健康检查；失败自动回滚旧镜像，`data/` 内机密与配置保留）。
 
-手动运行：`go build -o subgate . && ./subgate -data data`（首次启动自动生成管理员密码并打印）。
+手动运行：`go build -o subgate . && ./subgate -data data`（首次启动自动生成管理员密码、后台路径和默认 API Key 并打印，API Key 明文仅显示一次）。
 
 ## Cloudflare Tunnel 部署（推荐场景）
 
@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/josephrandall577/subgate/main/deplo
 
 ```bash
 curl -H "Authorization: Bearer <api_key>" https://后台地址/<后台路径>/api/risky
-# API Key 只在后台“审计”页生成/轮换时显示一次，服务端仅存 SHA-256 指纹；会话 Cookie 也可访问
+# 首次安装的默认 API Key 在初始化时打印一次；之后只在后台“审计”页生成/轮换时显示一次，服务端仅存 SHA-256 指纹；会话 Cookie 也可访问
 
 # 程序侧重置 token 后确认，后续 /api/risky 不再返回该 token：
 curl -X POST -H "Authorization: Bearer <api_key>" -H "Content-Type: application/json" \

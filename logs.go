@@ -43,7 +43,6 @@ const (
 
 func logFile(dir, day string) string { return filepath.Join(dir, "access-"+day+".jsonl") }
 
-// Logger 按天写 JSONL 访问日志（天然滚动，清理=删文件），并对字段、单日和总目录大小设上限。
 type Logger struct {
 	mu            sync.Mutex
 	dir           string
@@ -52,6 +51,8 @@ type Logger struct {
 	size          int64
 	maxDayBytes   int64
 	maxTotalBytes int64
+	totalBytes    int64
+	totalKnown    bool
 	dropped       atomic.Uint64
 	writeErrors   atomic.Uint64
 	lastErr       atomic.Pointer[string]
@@ -84,7 +85,7 @@ func sanitizeLogEntry(e *LogEntry) {
 	e.UA = truncateUTF8(e.UA, maxLogUABytes)
 	e.Token = truncateUTF8(e.Token, maxLogTokenBytes)
 	e.Block = truncateUTF8(e.Block, maxLogBlockBytes)
-	e.City = "" // 城市只允许查询时实时标注，导入内容不能污染落盘日志。
+	e.City = ""
 }
 
 func NewLogger(dir string) (*Logger, error) {
@@ -94,14 +95,21 @@ func NewLogger(dir string) (*Logger, error) {
 	return &Logger{dir: dir, maxDayBytes: defaultLogMaxMBPerDay << 20, maxTotalBytes: defaultLogMaxTotalMB << 20}, nil
 }
 
-// SetLimits 热更新日志容量（MB）；参数非法时忽略。
+func (l *Logger) keepFile() string {
+	if l.day == "" {
+		return ""
+	}
+	return logFile(l.dir, l.day)
+}
+
 func (l *Logger) SetLimits(dayMB, totalMB int64) {
 	if dayMB < 1 || totalMB < dayMB {
 		return
 	}
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	l.maxDayBytes, l.maxTotalBytes = dayMB<<20, totalMB<<20
-	l.mu.Unlock()
+	l.enforceTotalLocked(l.keepFile())
 }
 
 func (l *Logger) recordWriteError(err error) {
@@ -124,6 +132,26 @@ func (l *Logger) Stats() LoggerStats {
 	return st
 }
 
+func (l *Logger) openDayLocked(day string) error {
+	if l.f != nil {
+		_ = l.f.Close()
+		l.f = nil
+	}
+	path := logFile(l.dir, day)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		l.recordWriteError(err)
+		return err
+	}
+	var size int64
+	if fi, err := f.Stat(); err == nil {
+		size = fi.Size()
+	}
+	l.f, l.day, l.size = f, day, size
+	l.enforceTotalLocked(path)
+	return nil
+}
+
 func (l *Logger) Write(e *LogEntry) {
 	sanitizeLogEntry(e)
 	b, err := json.Marshal(e)
@@ -133,23 +161,10 @@ func (l *Logger) Write(e *LogEntry) {
 	line := append(b, '\n')
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	day := e.TS.Format(dayFmt)
-	if l.f == nil || day != l.day {
-		if l.f != nil {
-			_ = l.f.Close()
-		}
-		path := logFile(l.dir, day)
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if err != nil {
-			l.recordWriteError(err)
+	if l.f == nil || e.TS.Format(dayFmt) != l.day {
+		if l.openDayLocked(e.TS.Format(dayFmt)) != nil {
 			return
 		}
-		var size int64
-		if fi, err := f.Stat(); err == nil {
-			size = fi.Size()
-		}
-		l.f, l.day, l.size = f, day, size
-		l.enforceTotalLocked(path)
 	}
 	if l.maxDayBytes > 0 && l.size+int64(len(line)) > l.maxDayBytes {
 		n := l.dropped.Add(1)
@@ -165,10 +180,16 @@ func (l *Logger) Write(e *LogEntry) {
 		}
 		l.recordWriteError(err)
 		_ = l.f.Close()
-		l.f = nil
+		l.f, l.totalKnown = nil, false
 		return
 	}
 	l.size += int64(n)
+	if l.totalKnown {
+		l.totalBytes += int64(n)
+	}
+	if l.maxTotalBytes > 0 && (!l.totalKnown || l.totalBytes > l.maxTotalBytes) {
+		l.enforceTotalLocked(logFile(l.dir, l.day))
+	}
 }
 
 func (l *Logger) Close() {
@@ -213,8 +234,7 @@ func forEachEntry(files []string, fn func(LogEntry)) {
 
 type QueryOpts struct {
 	Range, IP, Status, Token, UA, SubPrefix string
-	SubOnly                                 bool
-	BlockOnly                               bool
+	SubOnly, BlockOnly                      bool
 	Limit                                   int
 }
 
@@ -229,25 +249,18 @@ func (l *Logger) Query(o QueryOpts) []LogEntry {
 		}
 	}
 	ua := strings.ToLower(o.UA)
+	keep := func(e LogEntry) bool {
+		return (o.IP == "" || strings.Contains(e.IP, o.IP)) &&
+			(st < 0 || e.Status == st) &&
+			(o.Token == "" || strings.Contains(e.Token, o.Token)) &&
+			(ua == "" || strings.Contains(strings.ToLower(e.UA), ua)) &&
+			(!o.SubOnly || (o.SubPrefix != "" && logSubscriptionPathAllowed(e.Path, o.SubPrefix))) &&
+			(!o.BlockOnly || e.Block != "")
+	}
 	ring := make([]LogEntry, 0, o.Limit)
 	next := 0
 	forEachEntry(l.files(o.Range), func(e LogEntry) {
-		if o.IP != "" && !strings.Contains(e.IP, o.IP) {
-			return
-		}
-		if st >= 0 && e.Status != st {
-			return
-		}
-		if o.Token != "" && !strings.Contains(e.Token, o.Token) {
-			return
-		}
-		if ua != "" && !strings.Contains(strings.ToLower(e.UA), ua) {
-			return
-		}
-		if o.SubOnly && (o.SubPrefix == "" || !logSubscriptionPathAllowed(e.Path, o.SubPrefix)) {
-			return
-		}
-		if o.BlockOnly && e.Block == "" {
+		if !keep(e) {
 			return
 		}
 		if len(ring) < o.Limit {
@@ -259,18 +272,15 @@ func (l *Logger) Query(o QueryOpts) []LogEntry {
 	})
 	out := ring
 	if len(ring) == o.Limit && next != 0 {
-		out = make([]LogEntry, 0, len(ring))
-		for i := 0; i < len(ring); i++ {
-			out = append(out, ring[(next+i)%len(ring)])
-		}
+		out = append(append([]LogEntry{}, ring[next:]...), ring[:next]...)
 	}
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i] // 最新在前
+		out[i], out[j] = out[j], out[i]
 	}
 	return out
 }
 
-// Import 合并外部 JSONL 日志：统一转换到服务器时区，按天归档、按整行去重、按时间排序。
+// Import 合并外部 JSONL 日志：按服务器时区归档、整行去重并按时间排序。
 func (l *Logger) Import(text string) (int, error) {
 	byDay := map[string][]LogEntry{}
 	sc := bufio.NewScanner(strings.NewReader(text))
@@ -285,19 +295,18 @@ func (l *Logger) Import(text string) (int, error) {
 			continue
 		}
 		sanitizeLogEntry(&e)
-		day := e.TS.Format(dayFmt)
-		byDay[day] = append(byDay[day], e)
+		byDay[e.TS.Format(dayFmt)] = append(byDay[e.TS.Format(dayFmt)], e)
 	}
 	if len(byDay) == 0 {
 		return 0, nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.f != nil { // 重写文件前放掉当前句柄，之后 Write 会重新打开
+	if l.f != nil {
 		_ = l.f.Close()
 		l.f, l.day, l.size = nil, "", 0
 	}
-	added := 0
+	l.totalKnown = false
 	days := make([]string, 0, len(byDay))
 	for day := range byDay {
 		days = append(days, day)
@@ -308,9 +317,8 @@ func (l *Logger) Import(text string) (int, error) {
 		data []byte
 	}
 	outputs := make([]output, 0, len(days))
-	// 先为全部日期完成去重、排序和容量校验，避免后面的日期超限时已写入前面的日期。
+	added := 0
 	for _, day := range days {
-		list := byDay[day]
 		path := logFile(l.dir, day)
 		seen := map[string]bool{}
 		var all []LogEntry
@@ -322,7 +330,7 @@ func (l *Logger) Import(text string) (int, error) {
 				all = append(all, e)
 			}
 		})
-		for _, e := range list {
+		for _, e := range byDay[day] {
 			b, _ := json.Marshal(e)
 			if !seen[string(b)] {
 				seen[string(b)] = true
@@ -340,7 +348,7 @@ func (l *Logger) Import(text string) (int, error) {
 		if l.maxDayBytes > 0 && int64(sb.Len()) > l.maxDayBytes {
 			return 0, fmt.Errorf("导入后 %s 日志将超过单日容量上限 %d MB，请拆分导入或提高上限", day, l.maxDayBytes>>20)
 		}
-		outputs = append(outputs, output{path: path, data: []byte(sb.String())})
+		outputs = append(outputs, output{path, []byte(sb.String())})
 	}
 	for _, out := range outputs {
 		if err := atomicWriteFile(out.path, out.data, 0o600); err != nil {
@@ -355,7 +363,6 @@ func (l *Logger) Cleanup(days int) (int, error) {
 	if days < 1 {
 		return 0, fmt.Errorf("天数须 >= 1")
 	}
-	// “保留 N 天”包含今天：N=5 时保留今天及之前 4 个日历日。
 	cutoff := time.Now().AddDate(0, 0, -(days - 1)).Format(dayFmt)
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -364,29 +371,15 @@ func (l *Logger) Cleanup(days int) (int, error) {
 	n := 0
 	for _, p := range files {
 		d := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(p), "access-"), ".jsonl")
-		if len(d) != len(dayFmt) {
-			continue
-		}
-		if d < cutoff { // ISO 日期字符串可直接比较
-			if os.Remove(p) == nil {
-				n++
-			}
+		if len(d) == len(dayFmt) && d < cutoff && os.Remove(p) == nil {
+			n++
 		}
 	}
-	keep := ""
-	if l.day != "" {
-		keep = logFile(l.dir, l.day)
-	}
-	n += l.enforceTotalLocked(keep)
-	return n, nil
+	return n + l.enforceTotalLocked(l.keepFile()), nil
 }
 
-// enforceTotalLocked 删除最旧日志直到目录总量不超过上限；keep 指向当前正在写的文件，永不删除。
-// 调用方必须持有 l.mu。
+// enforceTotalLocked 删除最旧日志直到目录总量不超过上限；调用方必须持有 l.mu。
 func (l *Logger) enforceTotalLocked(keep string) int {
-	if l.maxTotalBytes <= 0 {
-		return 0
-	}
 	files, _ := filepath.Glob(filepath.Join(l.dir, "access-*.jsonl"))
 	sort.Strings(files)
 	type item struct {
@@ -401,19 +394,21 @@ func (l *Logger) enforceTotalLocked(keep string) int {
 			total += fi.Size()
 		}
 	}
+	l.totalBytes, l.totalKnown = total, true
+	if l.maxTotalBytes <= 0 {
+		return 0
+	}
 	removed := 0
 	for _, it := range items {
 		if total <= l.maxTotalBytes {
 			break
 		}
-		if it.path == keep {
-			continue
-		}
-		if os.Remove(it.path) == nil {
+		if it.path != keep && os.Remove(it.path) == nil {
 			total -= it.size
 			removed++
 		}
 	}
+	l.totalBytes = total
 	return removed
 }
 
@@ -421,24 +416,20 @@ type KV struct {
 	Key   string `json:"key"`
 	Count int    `json:"count"`
 }
-
 type SuspToken struct {
 	Token   string `json:"token"`
 	IPCount int    `json:"ip_count"`
 	Reqs    int    `json:"reqs"`
 }
-
 type SuspIP struct {
 	IP         string `json:"ip"`
 	TokenCount int    `json:"token_count"`
 	Reqs       int    `json:"reqs"`
 }
-
 type HourBucket struct {
 	Total   int `json:"total"`
 	Blocked int `json:"blocked"`
 }
-
 type Analysis struct {
 	Total      int            `json:"total"`
 	Blocked    int            `json:"blocked"`
@@ -468,14 +459,11 @@ func topKV(m map[string]int, n int) []KV {
 	return out
 }
 
-// AnalyzeToday 扫描当日日志做分组计数。黑名单Token仅从Token维度统计排除（Total/Hourly/IP计数仍计入，监控语义）。
+// AnalyzeToday 扫描当日日志做分组计数；黑名单 Token 仅从 Token 维度排除。
 func (l *Logger) AnalyzeToday(tokenBL map[string]bool, tokenIPThresh, ipTokenThresh int) Analysis {
 	a := Analysis{}
-	ipc := map[string]int{}
-	tkc := map[string]int{}
-	bua := map[string]int{}
-	tokIPs := map[string]map[string]int{}
-	ipToks := map[string]map[string]bool{}
+	ipc, tkc, bua := map[string]int{}, map[string]int{}, map[string]int{}
+	tokIPs, ipToks := map[string]map[string]int{}, map[string]map[string]bool{}
 	forEachEntry(l.files("today"), func(e LogEntry) {
 		a.Total++
 		ipc[e.IP]++
@@ -499,19 +487,16 @@ func (l *Logger) AnalyzeToday(tokenBL map[string]bool, tokenIPThresh, ipTokenThr
 		}
 		ipToks[e.IP][e.Token] = true
 	})
-	a.UniqIPs = len(ipc)
-	a.TopIPs = topKV(ipc, 20)
-	a.TopTokens = topKV(tkc, 20)
-	a.SuspUA = topKV(bua, 20)
+	a.UniqIPs, a.TopIPs, a.TopTokens, a.SuspUA = len(ipc), topKV(ipc, 20), topKV(tkc, 20), topKV(bua, 20)
 	for t, ips := range tokIPs {
 		if len(ips) >= tokenIPThresh {
-			a.SuspTokens = append(a.SuspTokens, SuspToken{Token: t, IPCount: len(ips), Reqs: tkc[t]})
+			a.SuspTokens = append(a.SuspTokens, SuspToken{t, len(ips), tkc[t]})
 		}
 	}
 	sort.Slice(a.SuspTokens, func(i, j int) bool { return a.SuspTokens[i].IPCount > a.SuspTokens[j].IPCount })
 	for ip, ts := range ipToks {
 		if len(ts) >= ipTokenThresh {
-			a.SuspIPs = append(a.SuspIPs, SuspIP{IP: ip, TokenCount: len(ts), Reqs: ipc[ip]})
+			a.SuspIPs = append(a.SuspIPs, SuspIP{ip, len(ts), ipc[ip]})
 		}
 	}
 	sort.Slice(a.SuspIPs, func(i, j int) bool { return a.SuspIPs[i].TokenCount > a.SuspIPs[j].TokenCount })
@@ -526,23 +511,22 @@ func (l *Logger) AnalyzeToday(tokenBL map[string]bool, tokenIPThresh, ipTokenThr
 
 type RiskyToken struct {
 	Token                  string    `json:"token"`
-	CityCount              int       `json:"city_count"`               // 窗口内原始不同境内城市数
-	ProvinceCount          int       `json:"province_count"`           // 窗口内原始不同境内省份数
-	EffectiveCityCount     int       `json:"effective_city_count"`     // 达到每城请求/跨度条件的去重城市数（判定依据）
-	EffectiveProvinceCount int       `json:"effective_province_count"` // 有效城市覆盖到的去重省份数（判定依据）
-	Changes                int       `json:"changes"`                  // 有效城市间相邻跨市切换次数（仅参考）
-	ProvinceChanges        int       `json:"province_changes"`         // 有效城市间相邻跨省切换次数（仅参考）
-	Cities                 []string  `json:"cities"`                   // 原始城市，按时间顺序去重，最多30个
-	Provinces              []string  `json:"provinces"`                // 原始省份，按时间顺序去重，最多30个
-	EffectiveCities        []string  `json:"effective_cities"`         // 有效城市，按时间顺序去重，最多30个
-	EffectiveProvinces     []string  `json:"effective_provinces"`      // 有效城市覆盖的省份，最多30个
+	CityCount              int       `json:"city_count"`
+	ProvinceCount          int       `json:"province_count"`
+	EffectiveCityCount     int       `json:"effective_city_count"`
+	EffectiveProvinceCount int       `json:"effective_province_count"`
+	Changes                int       `json:"changes"`
+	ProvinceChanges        int       `json:"province_changes"`
+	Cities                 []string  `json:"cities"`
+	Provinces              []string  `json:"provinces"`
+	EffectiveCities        []string  `json:"effective_cities"`
+	EffectiveProvinces     []string  `json:"effective_provinces"`
 	IPs                    int       `json:"ips"`
 	Reqs                   int       `json:"reqs"`
 	FirstTS                time.Time `json:"first_ts"`
 	LastTS                 time.Time `json:"last_ts"`
 }
 
-// RiskRules 定义风险判定规则。
 type RiskRules struct {
 	Window       time.Duration
 	MinCities    int
@@ -563,8 +547,7 @@ func logSubscriptionPathAllowed(uri, subPath string) bool {
 	if i := strings.IndexAny(rawPath, "?#"); i >= 0 {
 		rawPath = rawPath[:i]
 	}
-	escaped := strings.ToLower(rawPath)
-	if strings.Contains(escaped, "%2f") || strings.Contains(escaped, "%5c") {
+	if strings.Contains(strings.ToLower(rawPath), "%2f") || strings.Contains(strings.ToLower(rawPath), "%5c") {
 		return false
 	}
 	decoded, err := url.PathUnescape(rawPath)
@@ -585,42 +568,30 @@ func logSubscriptionPathAllowed(uri, subPath string) bool {
 }
 
 func riskEntryEligible(e LogEntry, rules RiskRules) bool {
-	// 只有真正放行且上游成功的订阅拉取才代表客户端完成了一次 Token 使用。
-	if e.Block != "" || e.Status < 200 || e.Status >= 300 {
-		return false
-	}
-	return rules.SubPath == "" || logSubscriptionPathAllowed(e.Path, rules.SubPath)
+	return e.Block == "" && e.Status >= 200 && e.Status < 300 && (rules.SubPath == "" || logSubscriptionPathAllowed(e.Path, rules.SubPath))
 }
 
-// RiskyTokens 在有效境内城市中按去重口径判定：
-// 有效城市数 ≥ MinCities 或有效省份数 ≥ MinProvinces 判为风险。
-// 每城须先满足最少请求数与首末次请求跨度，过滤偶发定位和短时重试；
-// 相邻切换次数仅作为展示参考，不单独触发，避免两地交替造成误报。
-// 只有已放行且上游 2xx 的规范订阅请求参与；lookup 应只返回境内城市，exclude 跳过。
+// RiskyTokens 按有效境内城市/省份去重计数；每城须满足最少请求与首末跨度。
 func (l *Logger) RiskyTokens(lookup func(ip string) string, rules RiskRules, exclude map[string]bool) []RiskyToken {
 	cutoff := time.Now().Add(-rules.Window)
 	cutDay := cutoff.Format(dayFmt)
 	var files []string
-	for _, p := range l.files("all") { // 只读覆盖窗口的日文件
+	for _, p := range l.files("all") {
 		d := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(p), "access-"), ".jsonl")
 		if d >= cutDay {
 			files = append(files, p)
 		}
 	}
-	cityOf := map[string]string{} // IP→城市查询缓存
+	cityOf := map[string]string{}
 	type cityStat struct {
 		reqs        int
 		first, last time.Time
-		order       int
 	}
 	type acc struct {
-		r             RiskyToken
-		ips           map[string]bool
-		cities        map[string]*cityStat
-		cityOrder     []string
-		provinceOrder []string
-		provinceSeen  map[string]bool
-		effective     map[string]bool
+		r              RiskyToken
+		ips, effective map[string]bool
+		cities         map[string]*cityStat
+		cityOrder      []string
 	}
 	m := map[string]*acc{}
 	forEachEntry(files, func(e LogEntry) {
@@ -629,10 +600,7 @@ func (l *Logger) RiskyTokens(lookup func(ip string) string, rules RiskRules, exc
 		}
 		a := m[e.Token]
 		if a == nil {
-			a = &acc{
-				ips: map[string]bool{}, cities: map[string]*cityStat{},
-				provinceSeen: map[string]bool{}, effective: map[string]bool{},
-			}
+			a = &acc{ips: map[string]bool{}, cities: map[string]*cityStat{}, effective: map[string]bool{}}
 			a.r.Token, a.r.FirstTS, a.r.LastTS = e.Token, e.TS, e.TS
 			m[e.Token] = a
 		}
@@ -652,14 +620,9 @@ func (l *Logger) RiskyTokens(lookup func(ip string) string, rules RiskRules, exc
 		if city == "" {
 			return
 		}
-		province := provinceOfCity(city)
-		if province != "" && !a.provinceSeen[province] {
-			a.provinceSeen[province] = true
-			a.provinceOrder = append(a.provinceOrder, province)
-		}
 		s := a.cities[city]
 		if s == nil {
-			s = &cityStat{first: e.TS, last: e.TS, order: len(a.cityOrder)}
+			s = &cityStat{first: e.TS, last: e.TS}
 			a.cities[city] = s
 			a.cityOrder = append(a.cityOrder, city)
 		}
@@ -688,40 +651,36 @@ func (l *Logger) RiskyTokens(lookup func(ip string) string, rules RiskRules, exc
 				a.r.EffectiveCities = append(a.r.EffectiveCities, city)
 			}
 		}
-		effectiveProvinceSeen := map[string]bool{}
+		rawProvince, effectiveProvince := map[string]bool{}, map[string]bool{}
 		for _, city := range a.cityOrder {
-			if !a.effective[city] {
+			p := provinceOfCity(city)
+			if p == "" {
 				continue
 			}
-			province := provinceOfCity(city)
-			if province != "" && !effectiveProvinceSeen[province] {
-				effectiveProvinceSeen[province] = true
+			if !rawProvince[p] {
+				rawProvince[p] = true
+				a.r.ProvinceCount++
+				if len(a.r.Provinces) < 30 {
+					a.r.Provinces = append(a.r.Provinces, p)
+				}
+			}
+			if a.effective[city] && !effectiveProvince[p] {
+				effectiveProvince[p] = true
 				a.r.EffectiveProvinceCount++
 				if len(a.r.EffectiveProvinces) < 30 {
-					a.r.EffectiveProvinces = append(a.r.EffectiveProvinces, province)
+					a.r.EffectiveProvinces = append(a.r.EffectiveProvinces, p)
 				}
 			}
 		}
-		for i, province := range a.provinceOrder {
-			if i >= 30 {
-				break
-			}
-			a.r.Provinces = append(a.r.Provinces, province)
-		}
-		a.r.CityCount = len(a.cities)
-		a.r.ProvinceCount = len(a.provinceOrder)
-		a.r.IPs = len(a.ips)
+		a.r.CityCount, a.r.IPs = len(a.cities), len(a.ips)
 		if a.r.EffectiveCityCount >= rules.MinCities || a.r.EffectiveProvinceCount >= rules.MinProvinces {
 			risky[a.r.Token] = a
 		}
 	}
-
-	// 第二遍只为已判为风险的 Token 收集相邻城市序列，避免把窗口内所有请求事件常驻内存。
 	type visit struct {
-		ts       time.Time
-		city     string
-		province string
-		seq      int
+		ts      time.Time
+		city, p string
+		seq     int
 	}
 	events := map[string][]visit{}
 	if len(risky) > 0 {
@@ -731,18 +690,14 @@ func (l *Logger) RiskyTokens(lookup func(ip string) string, rules RiskRules, exc
 				return
 			}
 			a := risky[e.Token]
-			if a == nil {
-				return
-			}
 			city := cityOf[e.IP]
-			if city == "" || !a.effective[city] {
+			if a == nil || city == "" || !a.effective[city] {
 				return
 			}
-			events[e.Token] = append(events[e.Token], visit{ts: e.TS, city: city, province: provinceOfCity(city), seq: seq})
+			events[e.Token] = append(events[e.Token], visit{e.TS, city, provinceOfCity(city), seq})
 			seq++
 		})
 	}
-
 	out := make([]RiskyToken, 0, len(risky))
 	for token, a := range risky {
 		ev := events[token]
@@ -758,11 +713,11 @@ func (l *Logger) RiskyTokens(lookup func(ip string) string, rules RiskRules, exc
 				if v.city != prevCity {
 					a.r.Changes++
 				}
-				if prevProvince != "" && v.province != "" && v.province != prevProvince {
+				if prevProvince != "" && v.p != "" && v.p != prevProvince {
 					a.r.ProvinceChanges++
 				}
 			}
-			prevCity, prevProvince = v.city, v.province
+			prevCity, prevProvince = v.city, v.p
 		}
 		out = append(out, a.r)
 	}
@@ -784,7 +739,7 @@ func provinceOfCity(city string) string {
 		return ""
 	}
 	province := parts[0]
-	if parts[0] == "中国" {
+	if province == "中国" {
 		if len(parts) < 2 {
 			return ""
 		}
@@ -798,7 +753,7 @@ func provinceOfCity(city string) string {
 	return province
 }
 
-// TokenStats 黑名单Token监控：今天各Token被哪些IP拉取过几次。
+// TokenStats 黑名单 Token 监控：今天各 Token 被哪些 IP 拉取过几次。
 func (l *Logger) TokenStats(tokens []string) map[string][]KV {
 	want := map[string]bool{}
 	for _, t := range tokens {

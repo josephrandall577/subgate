@@ -21,7 +21,7 @@ jobs:
       - run: go vet ./...
       - run: go build -trimpath -o subgate .
       - run: go install golang.org/x/vuln/cmd/govulncheck@latest && govulncheck ./...
-      - run: shellcheck deploy.sh update.sh docker-entrypoint.sh
+      - run: shellcheck deploy.sh update.sh deploy-lib.sh docker-entrypoint.sh
 
   xboard-plugin:
     runs-on: ubuntu-latest

@@ -17,8 +17,6 @@ import (
 	"github.com/oschwald/maxminddb-golang/v2"
 )
 
-// 双库：GeoCN 提供中国大陆城市级精度（GeoLite2 对大陆 IPv4 基本只有国家级），GeoLite2 兜底境外。
-// 地址均可在设置页替换，任意 mmdb 均可（Lookup 自动识别三种字段结构）。
 const (
 	defaultGeoCNURL       = "https://github.com/ljxi/GeoCN/releases/download/v26.4.19/GeoCN.mmdb"
 	defaultGeoDBURL       = "https://github.com/P3TERX/GeoLite.mmdb/releases/download/2026.12.31/GeoLite2-City.mmdb"
@@ -29,17 +27,14 @@ const (
 )
 
 type geoDB struct {
-	name string
-	path string
-	rd   atomic.Pointer[maxminddb.Reader]
-	err  atomic.Pointer[string]
+	name, path string
+	rd         atomic.Pointer[maxminddb.Reader]
+	err        atomic.Pointer[string]
 }
 
-// GeoIP 城市级 IP 定位库，供风险 Token 检测与日志标注。
 type GeoIP struct {
-	cn             geoDB      // 中国大陆库，优先查询
-	city           geoDB      // 全球库，兜底
-	mu             sync.Mutex // 序列化下载
+	cn, city       geoDB
+	mu             sync.Mutex
 	version        atomic.Uint64
 	refreshRunning atomic.Bool
 }
@@ -54,14 +49,9 @@ func NewGeoIP(cnPath, cityPath string) *GeoIP {
 	return g
 }
 
-// Lookup 返回城市级定位串（如 "浙江省 杭州市"），境内境外都报（日志标注用）。
-// 无城市级数据（内网 IP、库未命中、仅国家/省级）返回空串。
-func (g *GeoIP) Lookup(a netip.Addr) string {
-	c, _ := g.lookup(a)
-	return c
-}
+func (g *GeoIP) Lookup(a netip.Addr) string { c, _ := g.lookup(a); return c }
 
-func (g *GeoIP) lookup(a netip.Addr) (city string, mainland bool) {
+func (g *GeoIP) lookup(a netip.Addr) (string, bool) {
 	if !a.IsValid() || a.IsLoopback() || a.IsPrivate() {
 		return "", false
 	}
@@ -69,6 +59,13 @@ func (g *GeoIP) lookup(a netip.Addr) (city string, mainland bool) {
 		return c, m
 	}
 	return lookupIn(g.city.rd.Load(), a)
+}
+
+func pickName(m map[string]string) string {
+	if v := m["zh-CN"]; v != "" {
+		return v
+	}
+	return m["en"]
 }
 
 func lookupIn(rd *maxminddb.Reader, a netip.Addr) (string, bool) {
@@ -79,7 +76,7 @@ func lookupIn(rd *maxminddb.Reader, a netip.Addr) (string, bool) {
 	if !res.Found() {
 		return "", false
 	}
-	// 结构1：GeoCN v26+，行政区划代码（数值或字符串）；该库仅收录中国大陆 IP
+	// GeoCN v26+ 行政区划代码；该库仅收录中国大陆 IP。
 	var dc struct {
 		Code any `maxminddb:"division_code"`
 	}
@@ -88,13 +85,7 @@ func lookupIn(rd *maxminddb.Reader, a netip.Addr) (string, bool) {
 			return s, true
 		}
 	}
-	// 结构2：GeoLite2-City，city/subdivisions/country 对象；大陆判定看国家码 CN（港澳台为 HK/MO/TW）
-	pick := func(m map[string]string) string {
-		if v := m["zh-CN"]; v != "" {
-			return v
-		}
-		return m["en"]
-	}
+	// GeoLite2-City；大陆判定看国家码 CN（港澳台为 HK/MO/TW）。
 	var g2 struct {
 		Country struct {
 			ISO   string            `maxminddb:"iso_code"`
@@ -107,13 +98,13 @@ func lookupIn(rd *maxminddb.Reader, a netip.Addr) (string, bool) {
 			Names map[string]string `maxminddb:"names"`
 		} `maxminddb:"city"`
 	}
-	if res.Decode(&g2) == nil && pick(g2.City.Names) != "" {
-		parts := []string{pick(g2.Country.Names)}
+	if res.Decode(&g2) == nil && pickName(g2.City.Names) != "" {
+		parts := []string{pickName(g2.Country.Names)}
 		if len(g2.Subs) > 0 {
-			parts = append(parts, pick(g2.Subs[0].Names))
+			parts = append(parts, pickName(g2.Subs[0].Names))
 		}
-		parts = append(parts, pick(g2.City.Names))
-		var out []string
+		parts = append(parts, pickName(g2.City.Names))
+		out := parts[:0]
 		for _, p := range parts {
 			if p != "" {
 				out = append(out, p)
@@ -121,7 +112,7 @@ func lookupIn(rd *maxminddb.Reader, a netip.Addr) (string, bool) {
 		}
 		return strings.Join(out, " "), g2.Country.ISO == "CN"
 	}
-	// 结构3：旧版 GeoCN 等社区库（仅中国），扁平字符串字段；类型不符时 Decode 出错落到这里
+	// 旧版社区库扁平字段。
 	var flat struct {
 		Province string `maxminddb:"province"`
 		City     string `maxminddb:"city"`
@@ -132,23 +123,23 @@ func lookupIn(rd *maxminddb.Reader, a netip.Addr) (string, bool) {
 	return "", false
 }
 
-// cnDivision 行政区划代码 → "省 市"。省级码（无城市信息）返回空；直辖市归并到市（避免 3100xx/3101xx 视为不同城市）。
+// cnDivision 行政区划代码 → "省 市"；直辖市归并到市。
 func cnDivision(code string) string {
 	if len(code) < 6 {
 		return ""
 	}
 	p := cnProvince[code[:2]]
 	switch code[:2] {
-	case "11", "12", "31", "50": // 直辖市：市=省
+	case "11", "12", "31", "50":
 		return p
 	}
 	if code[2:4] == "00" {
-		return "" // 省级码，城市未知
+		return ""
 	}
 	if c := cnCity[code[:4]]; c != "" {
 		return c
 	}
-	if p != "" { // 区划表未收录（省直辖县级等罕见码）：省+市级码前缀，键仍稳定
+	if p != "" {
 		return p + " " + code[:4]
 	}
 	return ""
@@ -162,9 +153,7 @@ func (g *GeoIP) LookupIP(ip string) string {
 	return g.Lookup(a.Unmap())
 }
 
-// LookupCNIP 仅中国大陆 IP 返回城市，其余（境外/港澳台/未知）返空。风险检测专用：
-// 客户端常经代理隧道更新订阅，来源是机场境外出口节点，不代表人的位置，计入会误报。
-// 大陆判定：GeoCN 命中（该库仅大陆）或 GeoLite2 国家码 CN。
+// LookupCNIP 仅中国大陆 IP 返回城市；风险检测专用。
 func (g *GeoIP) LookupCNIP(ip string) string {
 	a, err := netip.ParseAddr(ip)
 	if err != nil {
@@ -178,7 +167,7 @@ func (g *GeoIP) LookupCNIP(ip string) string {
 
 var geoHTTP = &http.Client{Timeout: 10 * time.Minute}
 
-// Refresh 逐库下载→mmdb 校验→原子替换。任一失败保留该库旧数据。
+// Refresh 逐库下载→校验→原子替换；任一失败保留旧数据。
 func (g *GeoIP) Refresh(cnURL, cityURL, cnHash, cityHash string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -193,8 +182,7 @@ func (g *GeoIP) refreshOne(d *geoDB, url, def, expectedHash, defHash string) {
 		url, expectedHash = def, defHash
 	}
 	if err := download(g, d, url, expectedHash); err != nil {
-		msg := err.Error()
-		d.err.Store(&msg)
+		d.err.Store(errPtr(err))
 		log.Printf("GeoIP库更新失败(%s): %v（保留旧库）", d.name, err)
 		return
 	}
@@ -216,36 +204,38 @@ func download(g *GeoIP, d *geoDB, url, expectedHash string) error {
 	if err != nil {
 		return err
 	}
-	const maxGeoDBBytes = int64(512 << 20)
+	const limit = int64(512 << 20)
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxGeoDBBytes+1))
-	if err == nil && n > maxGeoDBBytes {
-		err = fmt.Errorf("mmdb 超过 %d MB 安全上限", maxGeoDBBytes>>20)
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, limit+1))
+	if err == nil && n > limit {
+		err = fmt.Errorf("mmdb 超过 %d MB 安全上限", limit>>20)
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
+	if err == nil {
+		if got := hex.EncodeToString(h.Sum(nil)); expectedHash != "" && !strings.EqualFold(got, expectedHash) {
+			err = fmt.Errorf("SHA-256 校验失败：期望 %s，实际 %s", expectedHash, got)
+		}
+	}
+	var rd *maxminddb.Reader
+	if err == nil {
+		if rd, err = maxminddb.Open(tmp); err != nil {
+			err = fmt.Errorf("mmdb 校验失败: %w", err)
+		}
+	}
+	if err == nil {
+		err = os.Rename(tmp, d.path)
+	}
 	if err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	gotHash := hex.EncodeToString(h.Sum(nil))
-	if expectedHash != "" && !strings.EqualFold(gotHash, expectedHash) {
-		os.Remove(tmp)
-		return fmt.Errorf("SHA-256 校验失败：期望 %s，实际 %s", expectedHash, gotHash)
-	}
-	rd, err := maxminddb.Open(tmp) // 先校验再替换
-	if err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("mmdb 校验失败: %w", err)
-	}
-	if err := os.Rename(tmp, d.path); err != nil {
-		rd.Close()
+		if rd != nil {
+			rd.Close()
+		}
 		os.Remove(tmp)
 		return err
 	}
 	if old := d.rd.Swap(rd); old != nil {
-		time.AfterFunc(time.Minute, func() { old.Close() }) // 宽限期后关旧 mmap；在途查询微秒级，1分钟绰绰有余
+		time.AfterFunc(time.Minute, func() { old.Close() })
 	}
 	g.version.Add(1)
 	return nil
@@ -254,7 +244,7 @@ func download(g *GeoIP, d *geoDB, url, expectedHash string) error {
 type GeoDBStatus struct {
 	Name    string    `json:"name"`
 	Loaded  bool      `json:"loaded"`
-	Type    string    `json:"type,omitempty"` // mmdb 元数据中的库类型
+	Type    string    `json:"type,omitempty"`
 	Size    int64     `json:"size"`
 	MTime   time.Time `json:"mtime"`
 	Err     string    `json:"err,omitempty"`
@@ -279,28 +269,16 @@ func (g *GeoIP) Status() []GeoDBStatus {
 	return out
 }
 
-func (g *GeoIP) Loaded() bool {
-	return g.cn.rd.Load() != nil || g.city.rd.Load() != nil
-}
-
-// RiskReady 表示大陆城市库已加载，风控至少具备城市级判定基础。
-// geo_loaded 仍保留“任一库已加载”的兼容语义，不能单独用于风控就绪判断。
-func (g *GeoIP) RiskReady() bool {
-	return g.cn.rd.Load() != nil
-}
-
-func (g *GeoIP) Version() uint64 { return g.version.Load() }
-
+func (g *GeoIP) Loaded() bool         { return g.cn.rd.Load() != nil || g.city.rd.Load() != nil }
+func (g *GeoIP) RiskReady() bool      { return g.cn.rd.Load() != nil }
+func (g *GeoIP) Version() uint64      { return g.version.Load() }
 func (g *GeoIP) RefreshRunning() bool { return g.refreshRunning.Load() }
 
-// StartRefresh 后台刷新两库；已有刷新时返回 false，避免重复下载。
 func (g *GeoIP) StartRefresh(cnURL, cityURL, cnHash, cityHash string) bool {
 	if !g.refreshRunning.CompareAndSwap(false, true) {
 		return false
 	}
-	go func() {
-		g.Refresh(cnURL, cityURL, cnHash, cityHash)
-	}()
+	go g.Refresh(cnURL, cityURL, cnHash, cityHash)
 	return true
 }
 
@@ -309,7 +287,6 @@ func stale(d *geoDB) bool {
 	return err != nil || d.rd.Load() == nil || time.Since(fi.ModTime()) > 7*24*time.Hour
 }
 
-// AutoRefresh 启动时缺库或超7天则下载，此后每12小时检查一次；只下载过期的库。
 func (g *GeoIP) AutoRefresh(s *Store) {
 	check := func() {
 		if g.RefreshRunning() {

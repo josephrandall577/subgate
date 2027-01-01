@@ -18,25 +18,16 @@ import (
 )
 
 func TestReviewSubpathBoundaryAndEncoding(t *testing.T) {
-	cases := []struct {
+	for _, tc := range []struct {
 		url  string
 		want bool
 	}{
-		{"http://example.test/sub", true},
-		{"http://example.test/sub/", true},
-		{"http://example.test/sub/token", true},
-		{"http://example.test/subanything", false},
-		{"http://example.test/sub/../admin", false},
-		{"http://example.test/sub/%2e%2e/admin", false},
-		{"http://example.test/sub/a%2fb", false},
-		{"http://example.test/sub//token", false},
-		{"http://example.test/other", false},
-	}
-	for _, tc := range cases {
-		req := httptest.NewRequest(http.MethodGet, tc.url, nil)
-		if got := subscriptionPathAllowed(req, "/sub"); got != tc.want {
-			t.Errorf("subscriptionPathAllowed(%q)=%v want %v", tc.url, got, tc.want)
-		}
+		{"http://example.test/sub", true}, {"http://example.test/sub/", true}, {"http://example.test/sub/token", true},
+		{"http://example.test/subanything", false}, {"http://example.test/sub/../admin", false},
+		{"http://example.test/sub/%2e%2e/admin", false}, {"http://example.test/sub/a%2fb", false},
+		{"http://example.test/sub//token", false}, {"http://example.test/other", false},
+	} {
+		equal(t, subscriptionPathAllowed(httptest.NewRequest(http.MethodGet, tc.url, nil), "/sub"), tc.want, tc.url)
 	}
 }
 
@@ -56,13 +47,9 @@ func TestForwardedProtoBehindTrustedTunnel(t *testing.T) {
 	req.Header.Set("User-Agent", "Clash/1.0")
 	req.Header.Set("X-Forwarded-Proto", "https")
 	resp, err := (&http.Client{Transport: &http.Transport{DisableKeepAlives: true}}).Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	resp.Body.Close()
-	if proto := <-got; proto != "https" {
-		t.Fatalf("上游应收到 https，实际 %q", proto)
-	}
+	equal(t, <-got, "https", "上游 X-Forwarded-Proto")
 }
 
 func TestClientIPMultiHopAndMalformedChain(t *testing.T) {
@@ -70,13 +57,9 @@ func TestClientIPMultiHopAndMalformedChain(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("X-Forwarded-For", "9.9.9.9, 8.8.8.8")
-	if ip := clientIP(req, r); ip != netip.MustParseAddr("9.9.9.9") {
-		t.Fatalf("多级受信代理应从右向左跳过受信跳，得到 %s", ip)
-	}
+	equal(t, clientIP(req, r), netip.MustParseAddr("9.9.9.9"), "多级受信代理")
 	req.Header.Set("X-Forwarded-For", "9.9.9.9, not-an-ip")
-	if ip := clientIP(req, r); ip != netip.MustParseAddr("127.0.0.1") {
-		t.Fatalf("畸形链应退回直连地址，得到 %s", ip)
-	}
+	equal(t, clientIP(req, r), netip.MustParseAddr("127.0.0.1"), "畸形链退回直连")
 }
 
 func TestDropWithoutHijackerAbortsWithoutResponse(t *testing.T) {
@@ -84,23 +67,15 @@ func TestDropWithoutHijackerAbortsWithoutResponse(t *testing.T) {
 		defer func() { v = recover() }()
 		drop(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
 		return nil
-	}()
-	if recovered != http.ErrAbortHandler {
-		t.Fatalf("不支持 Hijack 时应 panic ErrAbortHandler，实际 %#v", recovered)
 	}
+	equal(t, recovered(), any(http.ErrAbortHandler), "无 Hijacker 中止值")
 }
 
 func TestRiskOnlyCountsSuccessfulAllowedSubscriptionPulls(t *testing.T) {
-	l, err := NewLogger(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := mustLogger(t, t.TempDir())
 	defer l.Close()
 	now := time.Now().Add(-3 * time.Hour)
-	cities := map[string]string{
-		"1.1.1.1": "广东省 深圳市", "2.2.2.2": "广东省 广州市",
-		"3.3.3.3": "浙江省 杭州市", "4.4.4.4": "江苏省 南京市", "5.5.5.5": "四川省 成都市",
-	}
+	cities := map[string]string{"1.1.1.1": "广东省 深圳市", "2.2.2.2": "广东省 广州市", "3.3.3.3": "浙江省 杭州市", "4.4.4.4": "江苏省 南京市", "5.5.5.5": "四川省 成都市"}
 	for ip := range cities {
 		for _, add := range []time.Duration{0, 10 * time.Minute} {
 			l.Write(&LogEntry{TS: now.Add(add), Token: "good-token-123456", IP: ip, Status: 200, Path: "/sub?token=good-token-123456"})
@@ -109,162 +84,94 @@ func TestRiskOnlyCountsSuccessfulAllowedSubscriptionPulls(t *testing.T) {
 			l.Write(&LogEntry{TS: now.Add(add), Token: "failed-upstream-123456", IP: ip, Status: 502, Path: "/sub?token=failed-upstream-123456"})
 		}
 	}
-	out := l.RiskyTokens(func(ip string) string { return cities[ip] }, RiskRules{
-		Window: 6 * time.Hour, MinCities: 5, MinProvinces: 3, MinCityReqs: 2, MinCitySpan: 10 * time.Minute, SubPath: "/sub",
-	}, nil)
-	if len(out) != 1 || out[0].Token != "good-token-123456" {
-		t.Fatalf("只应统计成功放行的规范订阅请求，得到 %+v", out)
-	}
+	out := l.RiskyTokens(func(ip string) string { return cities[ip] }, RiskRules{Window: 6 * time.Hour, MinCities: 5, MinProvinces: 3, MinCityReqs: 2, MinCitySpan: 10 * time.Minute, SubPath: "/sub"}, nil)
+	check(t, len(out) == 1 && out[0].Token == "good-token-123456", "只应统计成功放行的规范订阅请求，得到 %+v", out)
 }
 
 func TestGeoRiskReadyRequiresCNCityDB(t *testing.T) {
 	g := NewGeoIP(filepath.Join(t.TempDir(), "cn.mmdb"), filepath.Join(t.TempDir(), "city.mmdb"))
-	if g.Loaded() || g.RiskReady() {
-		t.Fatalf("空目录不应报告任何 Geo 就绪")
-	}
+	check(t, !g.Loaded() && !g.RiskReady(), "空目录不应报告任何 Geo 就绪")
 }
 
 func TestStoreUpdateFailureLeavesRuntimeUnchanged(t *testing.T) {
 	dir := t.TempDir()
-	s, err := LoadStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Update(func(c *Config) error { c.Upstream = "https://old.example"; return nil }); err != nil {
-		t.Fatal(err)
-	}
+	s := mustStore(t, dir)
+	must(t, s.Update(func(c *Config) error { c.Upstream = "https://old.example"; return nil }))
 	oldCfg, oldRev := s.Config(), s.Config().Revision
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.Chmod(dir, 0o500))
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	err = s.Update(func(c *Config) error { c.Upstream = "https://new.example"; return nil })
-	if err == nil {
-		t.Fatal("只读目录写盘应失败")
-	}
-	if got := s.Config(); got.Upstream != oldCfg.Upstream || got.Revision != oldRev {
-		t.Fatalf("写盘失败后运行态被污染: %+v", got)
-	}
-	if got := s.Rules().upstream.String(); got != "https://old.example" {
-		t.Fatalf("写盘失败后网关规则被污染: %s", got)
-	}
+	check(t, s.Update(func(c *Config) error { c.Upstream = "https://new.example"; return nil }) != nil, "只读目录写盘应失败")
+	got := s.Config()
+	check(t, got.Upstream == oldCfg.Upstream && got.Revision == oldRev && s.Rules().upstream.String() == "https://old.example", "写盘失败后状态被污染: %+v", got)
 }
 
 func TestStoreOptimisticRevisionConflict(t *testing.T) {
-	s, err := LoadStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := mustStore(t, t.TempDir())
 	r0 := s.Config().Revision
-	if err := s.UpdateExpected(&r0, func(c *Config) error { c.RatePerMin = 21; return nil }); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.UpdateExpected(&r0, func(c *Config) error { c.RatePerMin = 22; return nil }); !errors.Is(err, ErrRevisionConflict) {
-		t.Fatalf("旧 revision 应冲突，得到 %v", err)
-	}
-	if got := s.Config().RatePerMin; got != 21 {
-		t.Fatalf("冲突请求不应修改配置，得到 %v", got)
-	}
+	must(t, s.UpdateExpected(&r0, func(c *Config) error { c.RatePerMin = 21; return nil }))
+	check(t, errors.Is(s.UpdateExpected(&r0, func(c *Config) error { c.RatePerMin = 22; return nil }), ErrRevisionConflict), "旧 revision 应冲突")
+	equal(t, s.Config().RatePerMin, 21.0, "冲突后配置")
 }
 
 func TestAPIKeyHashingScopesAndRotation(t *testing.T) {
 	dir := t.TempDir()
-	s, err := LoadStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := mustStore(t, dir)
 	key, _, err := s.CreateAPIKey("reader", []string{ScopeRiskyRead})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := s.AuthenticateAPIKey(key, ScopeRiskyRead); !ok {
-		t.Fatal("只读 Key 应能读取风险")
-	}
-	if _, ok := s.AuthenticateAPIKey(key, ScopeRiskyAck); ok {
-		t.Fatal("只读 Key 不应具备 ack 权限")
-	}
+	must(t, err)
+	_, ok := s.AuthenticateAPIKey(key, ScopeRiskyRead)
+	check(t, ok, "只读 Key 应能读取风险")
+	_, ok = s.AuthenticateAPIKey(key, ScopeRiskyAck)
+	check(t, !ok, "只读 Key 不应具备 ack 权限")
 	b, _ := os.ReadFile(filepath.Join(dir, "secrets.json"))
-	if bytes.Contains(b, []byte(key)) {
-		t.Fatal("secrets.json 不应保存 API Key 明文")
-	}
+	check(t, !bytes.Contains(b, []byte(key)), "secrets.json 不应保存 API Key 明文")
 	newKey, _, err := s.RotateDefaultAPIKey()
-	if err != nil || newKey == "" {
-		t.Fatalf("轮换失败: %v", err)
-	}
-	if _, ok := s.AuthenticateAPIKey(key, ScopeRiskyRead); ok {
-		t.Fatal("轮换后旧 Key 必须失效")
-	}
-	if _, ok := s.AuthenticateAPIKey(newKey, ScopeRiskyAck); !ok {
-		t.Fatal("新默认 Key 应具备 ack 权限")
-	}
+	check(t, err == nil && newKey != "", "轮换失败: %v", err)
+	_, ok = s.AuthenticateAPIKey(key, ScopeRiskyRead)
+	check(t, !ok, "轮换后旧 Key 必须失效")
+	_, ok = s.AuthenticateAPIKey(newKey, ScopeRiskyAck)
+	check(t, ok, "新默认 Key 应具备 ack 权限")
 }
 
 func TestLoginRateStateAndCSRF(t *testing.T) {
 	dir := t.TempDir()
-	store, err := LoadStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SetCredentials("admin", "password123"); err != nil {
-		t.Fatal(err)
-	}
-	logger, _ := NewLogger(filepath.Join(dir, "logs"))
+	store := mustStore(t, dir)
+	must(t, store.SetCredentials("admin", "password123"))
+	logger := mustLogger(t, filepath.Join(dir, "logs"))
 	defer logger.Close()
 	ad := NewAdmin(store, logger, NewCloudIPs(filepath.Join(dir, "cloud.json")), NewGeoIP(filepath.Join(dir, "cn.mmdb"), filepath.Join(dir, "city.mmdb")))
 	for i := 0; i < loginMaxFailures; i++ {
 		ad.recordLoginFailure("203.0.113.9")
 	}
-	if ad.loginBlocked("203.0.113.9") <= 0 {
-		t.Fatal("连续失败后应进入登录封禁")
-	}
-
+	check(t, ad.loginBlocked("203.0.113.9") > 0, "连续失败后应封禁")
 	srv := httptest.NewServer(ad)
 	defer srv.Close()
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
 	_, panel := store.SecretsInfo()
 	base := srv.URL + "/" + panel + "/api/"
-	loginBody := strings.NewReader(`{"user":"admin","pass":"password123"}`)
-	req, _ := http.NewRequest(http.MethodPost, base+"login", loginBody)
-	req.Header.Set("Content-Type", "text/plain")
+	login := func(ct string) int {
+		req, _ := http.NewRequest(http.MethodPost, base+"login", strings.NewReader(`{"user":"admin","pass":"password123"}`))
+		req.Header.Set("Content-Type", ct)
+		resp, err := client.Do(req)
+		must(t, err)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	equal(t, login("text/plain"), http.StatusBadRequest, "text/plain 登录")
+	equal(t, login("application/json"), http.StatusOK, "正常登录")
+	req, _ := http.NewRequest("GET", base+"settings", nil)
 	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("text/plain 登录应被拒绝，得到 %d", resp.StatusCode)
-	}
-	req, _ = http.NewRequest(http.MethodPost, base+"login", strings.NewReader(`{"user":"admin","pass":"password123"}`))
-	req.Header.Set("Content-Type", "application/json")
-	resp, err = client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("正常登录失败: %d", resp.StatusCode)
-	}
-	req, _ = http.NewRequest(http.MethodGet, base+"settings", nil)
-	resp, err = client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	var settings map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&settings)
 	resp.Body.Close()
-	patch := map[string]any{"revision": settings["revision"], "rate_per_min": 31}
-	pb, _ := json.Marshal(patch)
+	pb, _ := json.Marshal(map[string]any{"revision": settings["revision"], "rate_per_min": 31})
 	req, _ = http.NewRequest(http.MethodPatch, base+"settings", bytes.NewReader(pb))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err = client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("无 CSRF 的会话写请求应 403，得到 %d", resp.StatusCode)
-	}
+	equal(t, resp.StatusCode, http.StatusForbidden, "无 CSRF")
 	var csrf string
 	for _, c := range jar.Cookies(req.URL) {
 		if c.Name == "sgc" {
@@ -276,55 +183,38 @@ func TestLoginRateStateAndCSRF(t *testing.T) {
 	req.Header.Set("X-CSRF-Token", csrf)
 	req.Header.Set("Origin", srv.URL)
 	resp, err = client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("携带 CSRF 的 PATCH 应成功，得到 %d", resp.StatusCode)
-	}
+	equal(t, resp.StatusCode, http.StatusOK, "携带 CSRF")
 }
 
 func TestImportedLogTimezoneAndTodayAnalysis(t *testing.T) {
 	oldLocal := time.Local
 	loc, err := time.LoadLocation("Asia/Singapore")
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	time.Local = loc
 	t.Cleanup(func() { time.Local = oldLocal })
-	l, err := NewLogger(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := mustLogger(t, t.TempDir())
 	defer l.Close()
 	now := time.Now().In(loc)
 	ts := time.Date(now.Year(), now.Month(), now.Day(), 1, 0, 0, 0, loc).UTC()
 	b, _ := json.Marshal(LogEntry{TS: ts, IP: "1.2.3.4", Method: "GET", Path: "/sub?token=x", Status: 200, UA: "Clash"})
-	if _, err := l.Import(string(b)); err != nil {
-		t.Fatal(err)
-	}
-	if got := l.Query(QueryOpts{Range: "today", Limit: 10}); len(got) != 1 {
-		t.Fatalf("本地今天的事件导入后应进入 today 查询，得到 %d", len(got))
-	}
-	if got := l.AnalyzeTodayForTest(); got != 1 {
-		t.Fatalf("今日分析应包含跨时区导入事件，得到 %d", got)
-	}
+	_, err = l.Import(string(b))
+	must(t, err)
+	equal(t, len(l.Query(QueryOpts{Range: "today", Limit: 10})), 1, "今日查询")
+	equal(t, l.AnalyzeToday(nil, 3, 3).Total, 1, "今日分析")
 }
 
 func TestLogQueryRingAndSizeCapAndRetentionBoundary(t *testing.T) {
-	l, _ := NewLogger(t.TempDir())
+	l := mustLogger(t, t.TempDir())
 	now := time.Now()
 	for i := 0; i < 10; i++ {
 		l.Write(&LogEntry{TS: now.Add(time.Duration(i) * time.Millisecond), Token: "t" + string(rune('0'+i)), IP: "1.1.1.1", Status: 200, Path: "/sub"})
 	}
 	l.Close()
 	got := l.Query(QueryOpts{Range: "today", Limit: 3})
-	if len(got) != 3 || got[0].Token != "t9" || got[2].Token != "t7" {
-		t.Fatalf("Query 应只保留最新 N 条并倒序: %+v", got)
-	}
-
-	capped, _ := NewLogger(t.TempDir())
+	check(t, len(got) == 3 && got[0].Token == "t9" && got[2].Token == "t7", "Query 应保留最新 N 条并倒序: %+v", got)
+	capped := mustLogger(t, t.TempDir())
 	capped.mu.Lock()
 	capped.maxDayBytes = 300
 	capped.mu.Unlock()
@@ -332,21 +222,13 @@ func TestLogQueryRingAndSizeCapAndRetentionBoundary(t *testing.T) {
 		capped.Write(&LogEntry{TS: now.Add(time.Duration(i) * time.Millisecond), IP: "1.1.1.1", UA: strings.Repeat("x", 100), Status: 200, Path: "/sub"})
 	}
 	capped.Close()
-	if capped.Stats().Dropped == 0 {
-		t.Fatal("超过单日上限应记录 dropped")
-	}
-
-	clean, _ := NewLogger(t.TempDir())
+	check(t, capped.Stats().Dropped > 0, "超过单日上限应记录 dropped")
+	clean := mustLogger(t, t.TempDir())
 	for _, daysAgo := range []int{4, 5} {
-		day := time.Now().AddDate(0, 0, -daysAgo).Format(dayFmt)
-		if err := os.WriteFile(logFile(clean.dir, day), []byte("{}\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		must(t, os.WriteFile(logFile(clean.dir, time.Now().AddDate(0, 0, -daysAgo).Format(dayFmt)), []byte("{}\n"), 0o600))
 	}
 	removed, err := clean.Cleanup(5)
-	if err != nil || removed != 1 {
-		t.Fatalf("保留5天应只删除第6个日历日，removed=%d err=%v", removed, err)
-	}
+	check(t, err == nil && removed == 1, "保留5天应只删除第6日, removed=%d err=%v", removed, err)
 }
 
 func TestCloudPrefixTrieAndTruncatedFetch(t *testing.T) {
@@ -354,56 +236,27 @@ func TestCloudPrefixTrieAndTruncatedFetch(t *testing.T) {
 	c.data["a"] = &providerData{Name: "A", CIDRs: []string{"10.0.0.0/8", "2001:db8::/32", "::ffff:192.0.2.0/120"}}
 	c.data["b"] = &providerData{Name: "B", CIDRs: []string{"10.1.0.0/16"}}
 	c.rebuild()
-	if got := c.Match(netip.MustParseAddr("10.1.2.3")); got != "B" {
-		t.Fatalf("应命中更长前缀 B，得到 %q", got)
+	for ip, want := range map[string]string{"10.1.2.3": "B", "10.2.3.4": "A", "2001:db8::1": "A", "192.0.2.1": "A"} {
+		equal(t, c.Match(netip.MustParseAddr(ip)), want, ip)
 	}
-	if got := c.Match(netip.MustParseAddr("10.2.3.4")); got != "A" {
-		t.Fatalf("应命中 A /8，得到 %q", got)
-	}
-	if got := c.Match(netip.MustParseAddr("2001:db8::1")); got != "A" {
-		t.Fatalf("应命中 IPv6 A，得到 %q", got)
-	}
-	if got := c.Match(netip.MustParseAddr("192.0.2.1")); got != "A" {
-		t.Fatalf("IPv4-mapped 前缀应安全命中，得到 %q", got)
-	}
-
 	oldHTTP := cloudHTTP
 	t.Cleanup(func() { cloudHTTP = oldHTTP })
 	cloudHTTP = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(strings.Repeat("#", (8<<20)+1)))}, nil
 	})}
-	if _, err := fetchCIDRs("https://example.test/list.txt"); err == nil {
-		t.Fatal("超过 8MB 的响应必须报错，不能当成功截断")
-	}
+	_, err := fetchCIDRs("https://example.test/list.txt")
+	check(t, err != nil, "超过 8MB 必须报错")
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// AnalyzeToday wrapper keeps the assertion readable while exercising production analysis.
-func (l *Logger) AnalyzeTodayForTest() int { return l.AnalyzeToday(nil, 3, 3).Total }
-
 func TestConfigUpgradesLegacyUnpinnedSources(t *testing.T) {
 	dir := t.TempDir()
-	legacy := map[string]any{
-		"geo_cn_url":       legacyDefaultGeoCNURL,
-		"geo_db_url":       legacyDefaultGeoDBURL,
-		"asn_url_template": legacyDefaultASNTemplate,
-	}
-	if err := writeJSONFile(filepath.Join(dir, "config.json"), legacy); err != nil {
-		t.Fatal(err)
-	}
-	s, err := LoadStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := s.Config()
-	if cfg.GeoCNURL != defaultGeoCNURL || cfg.GeoCNHash != defaultGeoCNHash ||
-		cfg.GeoDBURL != defaultGeoDBURL || cfg.GeoDBHash != defaultGeoDBHash ||
-		cfg.ASNURLTemplate != defaultASNTemplate {
-		t.Fatalf("旧 latest/master 数据源应迁移到固定版本: %+v", cfg)
-	}
+	must(t, writeJSONFile(filepath.Join(dir, "config.json"), map[string]any{"geo_cn_url": legacyDefaultGeoCNURL, "geo_db_url": legacyDefaultGeoDBURL, "asn_url_template": legacyDefaultASNTemplate}))
+	cfg := mustStore(t, dir).Config()
+	check(t, cfg.GeoCNURL == defaultGeoCNURL && cfg.GeoCNHash == defaultGeoCNHash && cfg.GeoDBURL == defaultGeoDBURL && cfg.GeoDBHash == defaultGeoDBHash && cfg.ASNURLTemplate == defaultASNTemplate, "旧数据源应迁移到固定版本: %+v", cfg)
 }
 
 func TestGeoDownloadRejectsChecksumMismatchBeforeInstall(t *testing.T) {
@@ -415,21 +268,15 @@ func TestGeoDownloadRejectsChecksumMismatchBeforeInstall(t *testing.T) {
 	dir := t.TempDir()
 	g := NewGeoIP(filepath.Join(dir, "cn.mmdb"), filepath.Join(dir, "city.mmdb"))
 	err := download(g, &g.cn, "https://example.test/cn.mmdb", strings.Repeat("0", 64))
-	if err == nil || !strings.Contains(err.Error(), "SHA-256") {
-		t.Fatalf("摘要不匹配必须拒绝安装，得到 %v", err)
-	}
-	if _, statErr := os.Stat(filepath.Join(dir, "cn.mmdb")); !os.IsNotExist(statErr) {
-		t.Fatalf("校验失败不应写入目标库: %v", statErr)
-	}
+	check(t, err != nil && strings.Contains(err.Error(), "SHA-256"), "摘要不匹配必须拒绝安装: %v", err)
+	_, statErr := os.Stat(filepath.Join(dir, "cn.mmdb"))
+	check(t, os.IsNotExist(statErr), "校验失败不应写入目标库")
 }
 
 func TestMachineAPIEnforcesScopes(t *testing.T) {
 	dir := t.TempDir()
-	store, err := LoadStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	logger, _ := NewLogger(filepath.Join(dir, "logs"))
+	store := mustStore(t, dir)
+	logger := mustLogger(t, filepath.Join(dir, "logs"))
 	defer logger.Close()
 	ad := NewAdmin(store, logger, NewCloudIPs(filepath.Join(dir, "cloud.json")), NewGeoIP(filepath.Join(dir, "cn.mmdb"), filepath.Join(dir, "city.mmdb")))
 	srv := httptest.NewServer(ad)
@@ -445,44 +292,27 @@ func TestMachineAPIEnforcesScopes(t *testing.T) {
 		}
 		req.Header.Set("Authorization", "Bearer "+key)
 		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
+		must(t, err)
 		resp.Body.Close()
 		return resp.StatusCode
 	}
-	if got := do(http.MethodGet, readKey, ""); got != http.StatusOK {
-		t.Fatalf("read-only Key 应可 GET，得到 %d", got)
-	}
-	if got := do(http.MethodPost, readKey, `{"tokens":["x"]}`); got != http.StatusUnauthorized {
-		t.Fatalf("read-only Key 不应可 ack，得到 %d", got)
-	}
-	if got := do(http.MethodGet, ackKey, ""); got != http.StatusUnauthorized {
-		t.Fatalf("ack-only Key 不应可 GET，得到 %d", got)
-	}
-	if got := do(http.MethodPost, ackKey, `{"tokens":["x"]}`); got != http.StatusOK {
-		t.Fatalf("ack-only Key 应可 ack，得到 %d", got)
-	}
+	equal(t, do(http.MethodGet, readKey, ""), http.StatusOK, "read-only GET")
+	equal(t, do(http.MethodPost, readKey, `{"tokens":["x"]}`), http.StatusUnauthorized, "read-only ack")
+	equal(t, do(http.MethodGet, ackKey, ""), http.StatusUnauthorized, "ack-only GET")
+	equal(t, do(http.MethodPost, ackKey, `{"tokens":["x"]}`), http.StatusOK, "ack-only ack")
 }
 
 func TestLegacySettingsURLChangeClearsStaleGeoHash(t *testing.T) {
 	dir := t.TempDir()
-	store, err := LoadStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	logger, _ := NewLogger(filepath.Join(dir, "logs"))
+	store := mustStore(t, dir)
+	logger := mustLogger(t, filepath.Join(dir, "logs"))
 	defer logger.Close()
 	ad := &Admin{store: store, logger: logger}
-	body := fmt.Sprintf(`{"revision":%d,"geo_cn_url":"https://mirror.example/GeoCN.mmdb"}`, store.Config().Revision)
-	req := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(fmt.Sprintf(`{"revision":%d,"geo_cn_url":"https://mirror.example/GeoCN.mmdb"}`, store.Config().Revision)))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	ad.settingsPost(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("settings status=%d body=%s", w.Code, w.Body.String())
-	}
-	if got := store.Config(); got.GeoCNURL != "https://mirror.example/GeoCN.mmdb" || got.GeoCNHash != "" {
-		t.Fatalf("自定义新 URL 不应继承默认摘要: %+v", got)
-	}
+	equal(t, w.Code, http.StatusOK, w.Body.String())
+	got := store.Config()
+	check(t, got.GeoCNURL == "https://mirror.example/GeoCN.mmdb" && got.GeoCNHash == "", "自定义新 URL 不应继承默认摘要: %+v", got)
 }

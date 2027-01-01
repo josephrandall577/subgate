@@ -123,6 +123,24 @@ namespace {
     ]);
     check($loopbackHttp->configurationError() === null, 'loopback HTTP should remain supported');
 
+    $ipv6Loopback = RiskConfig::fromArray([
+        'subgate_base_url' => 'http://[::1]:18081/abc/',
+        'subgate_api_key' => 'k',
+    ]);
+    check(
+        $ipv6Loopback->configurationError() === null && $ipv6Loopback->baseUrl === 'http://[::1]:18081/abc',
+        'IPv6 loopback HTTP should preserve brackets and normalize the path'
+    );
+
+    $ipv6Https = RiskConfig::fromArray([
+        'subgate_base_url' => 'https://[2001:DB8::1]:8443/subgate/',
+        'subgate_api_key' => 'k',
+    ]);
+    check(
+        $ipv6Https->configurationError() === null && $ipv6Https->baseUrl === 'https://[2001:db8::1]:8443/subgate',
+        'IPv6 HTTPS URL should preserve brackets while lowercasing the host'
+    );
+
     $https = RiskConfig::fromArray([
         'subgate_base_url' => 'https://admin.example.com/abc/',
         'subgate_api_key' => 'k',

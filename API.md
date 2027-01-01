@@ -66,7 +66,7 @@
 Authorization: Bearer <api_key>
 ```
 
-- Key 由后台生成/轮换，格式 `sg_<id>_<secret>`；明文只在生成/轮换响应中出现一次，服务端只存 SHA-256 指纹。
+- Key 由首次初始化或后台生成/轮换，格式 `sg_<id>_<secret>`；首次生成的默认 Key 明文只在启动/`-init` 日志中打印一次，后续明文只在生成/轮换响应中出现一次，服务端只存 SHA-256 指纹。
 - 作用域：`risky:read` 仅允许 `GET /api/risky`；`risky:ack` 仅允许 `POST /api/risky/ack`。默认/轮换 Key 同时拥有两者，也可通过 `POST /api/apikeys/create` 创建单一作用域 Key。
 - 旧版本明文 `api_key` 会在首次启动时自动迁移为哈希记录并清空明文字段，原 Key 继续有效。
 - `POST /api/apikeys/rotate` 会撤销全部旧 Key 并返回新默认 Key；轮换后需同步更新外部插件。

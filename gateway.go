@@ -63,16 +63,7 @@ func NewGateway(store *Store, logger *Logger, cloud *CloudIPs) *Gateway {
 			}
 			pr.Out.Header.Set("X-Forwarded-Proto", proto)
 		},
-		Transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          64,
-			MaxIdleConnsPerHost:   32,
-			IdleConnTimeout:       90 * time.Second, // 上游换IP后旧连接最多再活90s，新连接自动重新走DNS解析
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
-		},
+		Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext, ForceAttemptHTTP2: true, MaxIdleConns: 64, MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 30 * time.Second},
 	}
 	go g.janitor()
 	return g
@@ -91,7 +82,7 @@ func extractToken(req *http.Request) string {
 	if i := strings.LastIndexByte(p, '/'); i >= 0 {
 		p = p[i+1:]
 	}
-	p, _, _ = strings.Cut(p, "&") // 客户端误用 & 拼参数（无?，如 /TOKEN&flag=meta）时截掉伪查询串
+	p, _, _ = strings.Cut(p, "&")
 	if tokenSeg.MatchString(p) {
 		return p
 	}
@@ -102,11 +93,7 @@ func extractToken(req *http.Request) string {
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r := g.store.Rules()
 	ip := clientIP(req, r)
-	e := &LogEntry{
-		TS: time.Now(), IP: ip.String(), Method: req.Method,
-		Path: req.URL.RequestURI(), UA: req.UserAgent(),
-		Token: extractToken(req),
-	}
+	e := &LogEntry{TS: time.Now(), IP: ip.String(), Method: req.Method, Path: req.URL.RequestURI(), UA: req.UserAgent(), Token: extractToken(req)}
 	ww := &respWriter{ResponseWriter: w}
 	defer func() {
 		e.Status = ww.status
@@ -329,13 +316,11 @@ func (w *respWriter) WriteHeader(c int) {
 		w.ResponseWriter.WriteHeader(c)
 		return
 	}
-	if w.status != 0 {
-		return
+	if w.status == 0 {
+		w.status = c
+		w.ResponseWriter.WriteHeader(c)
 	}
-	w.status = c
-	w.ResponseWriter.WriteHeader(c)
 }
-
 func (w *respWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
@@ -344,7 +329,6 @@ func (w *respWriter) Write(b []byte) (int, error) {
 	w.bytes += int64(n)
 	return n, err
 }
-
 func (w *respWriter) Flush() {
 	if w.status == 0 {
 		w.status = http.StatusOK
@@ -353,7 +337,6 @@ func (w *respWriter) Flush() {
 		f.Flush()
 	}
 }
-
 func (w *respWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	h, ok := w.ResponseWriter.(http.Hijacker)
 	if !ok {

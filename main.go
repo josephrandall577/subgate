@@ -28,21 +28,24 @@ func healthDialHost(addr string) string {
 	return host
 }
 
+func listenPort(addr string) (string, error) {
+	host := healthDialHost(addr)
+	_, port, err := net.SplitHostPort(addr)
+	return net.JoinHostPort(host, port), err
+}
+
 func runHealthcheck(dataDir string) error {
-	store, err := LoadStore(dataDir)
+	store, err := LoadStoreReadOnly(dataDir)
 	if err != nil {
 		return err
 	}
 	cfg := store.Config()
 	_, panel := store.SecretsInfo()
-	host := healthDialHost(cfg.AdminAddr)
-	_, adminPort, err := net.SplitHostPort(cfg.AdminAddr)
+	adminAddr, err := listenPort(cfg.AdminAddr)
 	if err != nil {
 		return err
 	}
-	url := "http://" + net.JoinHostPort(host, adminPort) + "/" + panel + "/"
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(url)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + adminAddr + "/" + panel + "/")
 	if err != nil {
 		return fmt.Errorf("管理后台无响应: %w", err)
 	}
@@ -51,16 +54,30 @@ func runHealthcheck(dataDir string) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("管理后台健康检查 HTTP %d", resp.StatusCode)
 	}
-	gwHost := healthDialHost(cfg.GatewayAddr)
-	_, gwPort, err := net.SplitHostPort(cfg.GatewayAddr)
+	gwAddr, err := listenPort(cfg.GatewayAddr)
 	if err != nil {
 		return err
 	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(gwHost, gwPort), 3*time.Second)
+	conn, err := net.DialTimeout("tcp", gwAddr, 3*time.Second)
 	if err != nil {
 		return fmt.Errorf("网关端口无响应: %w", err)
 	}
 	_ = conn.Close()
+	return nil
+}
+
+func printInfo(dataDir string) error {
+	store, err := LoadStoreReadOnly(dataDir)
+	if err != nil {
+		return err
+	}
+	cfg := store.Config()
+	user, panel := store.SecretsInfo()
+	adminAddr, err := listenPort(cfg.AdminAddr)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("网关监听: %s\n管理后台: http://%s/%s/\n管理账号: %s\n", cfg.GatewayAddr, adminAddr, panel, user)
 	return nil
 }
 
@@ -69,7 +86,7 @@ func main() {
 	initMode := flag.Bool("init", false, "写入 secrets.json 后退出")
 	initConfigMode := flag.Bool("init-config", false, "写入 config.json 后退出（供部署脚本安全生成 JSON）")
 	healthcheck := flag.Bool("healthcheck", false, "检查管理后台与网关端口后退出")
-	printInfo := flag.Bool("print-info", false, "打印当前监听地址与后台路径后退出")
+	printInfoFlag := flag.Bool("print-info", false, "打印当前监听地址与后台路径后退出")
 	user := flag.String("user", "admin", "-init: 管理员用户名")
 	pass := flag.String("pass", "", "-init: 管理员密码（空则随机生成）")
 	panel := flag.String("panel", "", "-init: 后台隐藏路径（空则随机生成）")
@@ -90,32 +107,16 @@ func main() {
 		log.Printf("健康检查通过")
 		return
 	}
-	if *printInfo {
-		store, err := LoadStore(*dataDir)
-		if err != nil {
+	if *printInfoFlag {
+		if err := printInfo(*dataDir); err != nil {
 			log.Fatal(err)
 		}
-		cfg := store.Config()
-		user, panel := store.SecretsInfo()
-		adminHost := healthDialHost(cfg.AdminAddr)
-		_, adminPort, err := net.SplitHostPort(cfg.AdminAddr)
-		if err != nil {
-			log.Fatal(err)
-		}
-		fmt.Printf("网关监听: %s\n", cfg.GatewayAddr)
-		fmt.Printf("管理后台: http://%s/%s/\n", net.JoinHostPort(adminHost, adminPort), panel)
-		fmt.Printf("管理账号: %s\n", user)
 		return
 	}
 	if *initConfigMode {
 		cfg := defaultConfig()
-		cfg.Upstream = strings.TrimSpace(*upstream)
-		cfg.SubPath = strings.TrimSpace(*subPath)
-		cfg.GatewayAddr = strings.TrimSpace(*gatewayAddr)
-		cfg.AdminAddr = strings.TrimSpace(*adminAddr)
-		cfg.RealIPHeader = strings.TrimSpace(*realIPHeader)
-		cfg.CertDomain = strings.TrimSpace(*certDomain)
-		cfg.TrustedProxies = nil
+		cfg.Upstream, cfg.SubPath, cfg.GatewayAddr, cfg.AdminAddr = strings.TrimSpace(*upstream), strings.TrimSpace(*subPath), strings.TrimSpace(*gatewayAddr), strings.TrimSpace(*adminAddr)
+		cfg.RealIPHeader, cfg.CertDomain, cfg.TrustedProxies = strings.TrimSpace(*realIPHeader), strings.TrimSpace(*certDomain), nil
 		for _, p := range strings.Split(*trusted, ",") {
 			if p = strings.TrimSpace(p); p != "" {
 				cfg.TrustedProxies = append(cfg.TrustedProxies, p)
@@ -135,11 +136,12 @@ func main() {
 		return
 	}
 	if *initMode {
-		sec, err := writeSecrets(*dataDir, *user, *pass, *panel)
+		sec, key, err := writeSecrets(*dataDir, *user, *pass, *panel)
 		if err != nil {
 			log.Fatal(err)
 		}
 		log.Printf("secrets.json 已写入：用户 %s，后台路径 /%s/", sec.User, sec.PanelPath)
+		log.Printf("默认 API Key（仅显示一次）: %s", key)
 		return
 	}
 
@@ -154,7 +156,7 @@ func main() {
 	defer logger.Close()
 	cfg := store.Config()
 	logger.SetLimits(cfg.LogMaxMBPerDay, cfg.LogMaxTotalMB)
-	go func() { // 日志自动清理：每小时按配置保留天数删过期文件（改配置热生效，今天永不删）
+	go func() {
 		for {
 			if n, _ := logger.Cleanup(store.Config().LogRetainDays); n > 0 {
 				log.Printf("日志自动清理: 删除 %d 个过期文件", n)
@@ -166,21 +168,13 @@ func main() {
 	go cloud.AutoRefresh(store)
 	geo := NewGeoIP(filepath.Join(*dataDir, "geocn.mmdb"), filepath.Join(*dataDir, "geocity.mmdb"))
 	go geo.AutoRefresh(store)
-
 	if cfg.Upstream == "" {
 		log.Printf("警告: 尚未配置上游地址，请到管理后台设置")
 	}
-
-	gwSrv := &http.Server{
-		Addr: cfg.GatewayAddr, Handler: NewGateway(store, logger, cloud),
-		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
-		WriteTimeout: 2 * time.Minute, IdleTimeout: 65 * time.Second, MaxHeaderBytes: 64 << 10,
+	server := func(addr string, handler http.Handler) *http.Server {
+		return &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 2 * time.Minute, IdleTimeout: 65 * time.Second, MaxHeaderBytes: 64 << 10}
 	}
-	adSrv := &http.Server{
-		Addr: cfg.AdminAddr, Handler: NewAdmin(store, logger, cloud, geo),
-		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
-		WriteTimeout: 2 * time.Minute, IdleTimeout: 65 * time.Second, MaxHeaderBytes: 64 << 10,
-	}
+	gwSrv, adSrv := server(cfg.GatewayAddr, NewGateway(store, logger, cloud)), server(cfg.AdminAddr, NewAdmin(store, logger, cloud, geo))
 	go func() {
 		log.Printf("网关监听 %s（订阅路径 %s）", cfg.GatewayAddr, cfg.SubPath)
 		if err := gwSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -194,7 +188,6 @@ func main() {
 			log.Fatalf("管理后台: %v", err)
 		}
 	}()
-
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
 	<-ch
