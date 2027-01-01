@@ -811,25 +811,37 @@
               ><input id="s_rspan" type="number" min="1" />
             </div>
             <div class="kv">
-              <span>GeoCN库地址 <span class="hint">中国城市，优先查</span></span
+              <span>GeoCN库地址 <span class="hint">固定版本；中国城市优先查</span></span
               ><input id="s_geocn" />
             </div>
             <div class="kv">
-              <span>GeoIP全球库地址 <span class="hint">境外兑底</span></span
+              <span>GeoCN SHA-256 <span class="hint">64位hex，可空</span></span
+              ><input id="s_geocn_hash" />
+            </div>
+            <div class="kv">
+              <span>GeoIP全球库地址 <span class="hint">固定版本；境外兜底</span></span
               ><input id="s_geourl" />
             </div>
             <div class="kv">
-              <span
-                >API Key <span class="hint">外部程序调 /api/risky</span></span
-              ><span id="s_apikey"></span>
+              <span>GeoIP全球库 SHA-256 <span class="hint">64位hex，可空</span></span
+              ><input id="s_geourl_hash" />
             </div>
+            <div class="kv">
+              <span
+                >API Keys <span class="hint">哈希存储；明文只在生成/轮换时显示一次</span></span
+              ><span id="s_apikeys"></span>
+            </div>
+            <div class="row">
+              <button id="rotateApiKey">轮换默认 API Key（撤销全部旧 Key）</button>
+            </div>
+            <div id="apiKeyNew" class="hint"></div>
             <button class="pri" id="saveAudit">保存审计设置</button>
           </div>
           <div class="card">
             <h3>
               GeoIP城市库
               <span class="hint"
-                >风险Token检测与日志城市标注；每7天自动更新，失败保留旧库；地址可换
+                >风险Token检测与日志城市标注；固定版本+SHA-256，每7天校验/重下，失败保留旧库
                 GeoLite2-City / GeoCN</span
               >
             </h3>
@@ -1085,8 +1097,22 @@
             </div>
             <div class="kv">
               <span
-                >日志保留天数 <span class="hint">过期整天自动删除</span></span
+                >日志保留天数 <span class="hint">含今天，过期整天自动删除</span></span
               ><input id="s_retain" type="number" min="1" />
+            </div>
+            <div class="kv">
+              <span>单日日志上限（MB）</span
+              ><input id="s_log_day" type="number" min="1" />
+            </div>
+            <div class="kv">
+              <span>日志目录总上限（MB）</span
+              ><input id="s_log_total" type="number" min="1" />
+            </div>
+            <div class="kv">
+              <span
+                >HTTPS 安全 Cookie
+                <span class="hint">管理后台经 HTTPS 隧道访问时开启</span></span
+              ><input id="s_secure_cookie" type="checkbox" />
             </div>
             <div class="kv">
               <span>证书监控域名</span
@@ -1115,7 +1141,7 @@
           </div>
           <div class="card">
             <h3>
-              云厂商IP库 <span class="hint">每7天自动刷新；失败保留旧数据</span>
+              云厂商IP库 <span class="hint">固定提交，每7天校验/重下；失败保留旧数据</span>
             </h3>
             <div class="row"><button id="cloudRefresh">立即刷新</button></div>
             <table>
@@ -1196,13 +1222,26 @@
         }, 2600);
       }
 
-      async function api(path, body, raw) {
-        const opt = { method: body !== undefined ? "POST" : "GET" };
+      const cookieValue = (name) => {
+        const p = document.cookie
+          .split("; ")
+          .find((x) => x.startsWith(name + "="));
+        return p ? decodeURIComponent(p.slice(name.length + 1)) : "";
+      };
+      async function api(path, body, raw, method) {
+        const verb = method || (body !== undefined ? "POST" : "GET");
+        const opt = { method: verb, credentials: "same-origin" };
         if (body !== undefined) {
           opt.headers = {
             "Content-Type": raw ? "text/plain" : "application/json",
           };
           opt.body = raw ? body : JSON.stringify(body);
+        } else if (verb !== "GET" && verb !== "HEAD") {
+          opt.headers = {};
+        }
+        if (verb !== "GET" && verb !== "HEAD") {
+          const csrf = cookieValue("sgc");
+          if (csrf) opt.headers["X-CSRF-Token"] = csrf;
         }
         const r = await fetch("api/" + path, opt);
         if (r.status === 401) {
@@ -1505,12 +1544,17 @@
           ),
           4,
         );
-        const rk = await api("risky");
+        const rk = await api("risky?limit=1000");
         const minCities = rk.min_cities;
         const minProvinces = rk.min_provinces ?? 3;
         $("#riskHint").textContent =
           `${rk.window_min}分钟内有效大陆城市≥${minCities}个或有效省份≥${minProvinces}个；每城≥${rk.min_city_reqs}次且跨度≥${rk.min_city_span_min}分钟（境外/港澳台不计，按去重计数）` +
-          (rk.geo_loaded ? "" : "；GeoIP库未加载，请点下方立即更新");
+          (rk.risk_geo_ready
+            ? ""
+            : "；GeoCN大陆城市库未就绪，风控处于失明状态，请点下方立即更新") +
+          (rk.total > (rk.tokens || []).length
+            ? `；当前仅显示前 ${(rk.tokens || []).length}/${rk.total} 个`
+            : "");
         fillT(
           "#aRisk",
           (rk.tokens || []).map((x) =>
@@ -1556,10 +1600,33 @@
         $("#s_rreqs").value = st.risk_city_min_reqs;
         $("#s_rspan").value = st.risk_city_min_span_min;
         $("#s_geocn").value = st.geo_cn_url;
+        $("#s_geocn_hash").value = st.geo_cn_sha256 || "";
         $("#s_geourl").value = st.geo_db_url;
-        $("#s_apikey").replaceChildren(tokSpan(st.api_key || ""));
+        $("#s_geourl_hash").value = st.geo_db_sha256 || "";
+        renderAPIKeys(st.api_keys || []);
         loadGeo();
       }
+      function renderAPIKeys(keys) {
+        $("#s_apikeys").replaceChildren(
+          ...keys.map((k) =>
+            h(
+              "div",
+              { class: "mono" },
+              `${k.name} · ${k.scopes.join(",")} · ${k.last_used_at ? "最近使用 " + fmtTime(k.last_used_at) : "尚未使用"}`,
+            ),
+          ),
+        );
+      }
+      $("#rotateApiKey").onclick = async () => {
+        if (!confirm("轮换会立即撤销全部旧 API Key，外部轮换插件需同步更新，继续？")) return;
+        const d = await api("apikeys/rotate", {});
+        renderAPIKeys(d.api_keys || []);
+        $("#apiKeyNew").replaceChildren(
+          h("div", null, "新 Key（只显示这一次，请立即保存）："),
+          tokSpan(d.key),
+        );
+        toast("API Key 已轮换");
+      };
       $("#auRefresh").onclick = loadAudit;
       $("#saveAudit").onclick = async () => {
         await saveSettingsPatch({
@@ -1571,7 +1638,9 @@
           risk_city_min_reqs: +$("#s_rreqs").value,
           risk_city_min_span_min: +$("#s_rspan").value,
           geo_cn_url: $("#s_geocn").value,
+          geo_cn_sha256: $("#s_geocn_hash").value,
           geo_db_url: $("#s_geourl").value,
+          geo_db_sha256: $("#s_geourl_hash").value,
         });
         toast("审计设置已保存，立即生效");
       };
@@ -1745,16 +1814,19 @@
         $("#s_rate").value = d.rate_per_min;
         $("#s_burst").value = d.rate_burst;
         $("#s_retain").value = d.log_retain_days;
+        $("#s_log_day").value = d.log_max_mb_per_day;
+        $("#s_log_total").value = d.log_max_total_mb;
+        $("#s_secure_cookie").checked = !!d.secure_cookies;
         $("#s_cert").value = d.cert_domain;
         $("#s_asn").value = d.asn_url_template;
         $("#s_panel_path").textContent = "/" + d.panel_path + "/";
         $("#p_user").value = d.user;
         loadCloud();
       }
-      /* 部分字段提交：先取当前全量配置再覆盖本页字段，设置页与审计页互不踩踏 */
+      /* 服务端原子 PATCH + Revision 乐观锁，不再用 GET→合并→POST 的易丢更新模式 */
       async function saveSettingsPatch(patch) {
         const cur = await api("settings");
-        return api("settings", Object.assign({}, cur, patch));
+        return api("settings", Object.assign({ revision: cur.revision }, patch), false, "PATCH");
       }
       $("#saveSettings").onclick = async () => {
         const d = await saveSettingsPatch({
@@ -1771,6 +1843,9 @@
           rate_per_min: +$("#s_rate").value,
           rate_burst: +$("#s_burst").value,
           log_retain_days: +$("#s_retain").value,
+          log_max_mb_per_day: +$("#s_log_day").value,
+          log_max_total_mb: +$("#s_log_total").value,
+          secure_cookies: $("#s_secure_cookie").checked,
           cert_domain: $("#s_cert").value,
           asn_url_template: $("#s_asn").value,
         });
@@ -1808,11 +1883,13 @@
               h(
                 "td",
                 null,
-                p.err
-                  ? h("span", { class: "badge drop", title: p.err }, "失败")
-                  : p.count
-                    ? h("span", { class: "badge ok" }, "正常")
-                    : "",
+                p.running
+                  ? h("span", { class: "badge info" }, "刷新中")
+                  : p.err
+                    ? h("span", { class: "badge drop", title: p.err }, "失败")
+                    : p.count
+                      ? h("span", { class: "badge ok" }, "正常")
+                      : "",
               ),
             ),
           ),
@@ -1823,9 +1900,10 @@
         e.target.disabled = true;
         e.target.textContent = "刷新中…";
         try {
-          await api("cloudips/refresh", {});
+          const d = await api("cloudips/refresh", {});
+          toast(d.started ? "云IP库后台刷新已开始" : "云IP库正在刷新，已复用当前任务");
           await loadCloud();
-          toast("云IP库已刷新");
+          setTimeout(loadCloud, 1500);
         } finally {
           e.target.disabled = false;
           e.target.textContent = "立即刷新";
@@ -1857,11 +1935,13 @@
               h(
                 "td",
                 null,
-                x.err
-                  ? h("span", { class: "badge drop", title: x.err }, "失败")
-                  : x.loaded
-                    ? h("span", { class: "badge ok" }, "正常")
-                    : h("span", { class: "badge warn" }, "未加载"),
+                x.running
+                  ? h("span", { class: "badge info" }, "刷新中")
+                  : x.err
+                    ? h("span", { class: "badge drop", title: x.err }, "失败")
+                    : x.loaded
+                      ? h("span", { class: "badge ok" }, "正常")
+                      : h("span", { class: "badge warn" }, "未加载"),
               ),
             ),
           ),
@@ -1872,9 +1952,10 @@
         e.target.disabled = true;
         e.target.textContent = "下载中（库较大请耐心等待）…";
         try {
-          await api("geoip/refresh", {});
+          const d = await api("geoip/refresh", {});
+          toast(d.started ? "GeoIP 库后台下载已开始" : "GeoIP 库正在下载，已复用当前任务");
           await loadGeo();
-          toast("GeoIP库已更新（状态见下表）");
+          setTimeout(loadGeo, 1500);
         } finally {
           e.target.disabled = false;
           e.target.textContent = "立即更新";

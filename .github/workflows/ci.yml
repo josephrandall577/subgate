@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go mod verify
+      - run: go test -race -coverprofile=coverage.out ./...
+      - run: go vet ./...
+      - run: go build -trimpath -o subgate .
+      - run: go install golang.org/x/vuln/cmd/govulncheck@latest && govulncheck ./...
+      - run: shellcheck deploy.sh update.sh docker-entrypoint.sh
+
+  xboard-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          coverage: none
+      - run: find plugin/xboard-risk-rotation -name '*.php' -print0 | xargs -0 -n1 php -l
+      - run: php plugin/xboard-risk-rotation/tests/run.php

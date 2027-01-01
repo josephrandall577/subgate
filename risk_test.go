@@ -18,8 +18,8 @@ type riskTestBlock struct {
 }
 
 func writeRiskBlock(l *Logger, base time.Time, token string, block riskTestBlock) {
-	l.Write(&LogEntry{TS: base.Add(block.start), Token: token, IP: block.ip, Block: "测试"})
-	l.Write(&LogEntry{TS: base.Add(block.start + 10*time.Minute), Token: token, IP: block.ip, Block: "测试"})
+	l.Write(&LogEntry{TS: base.Add(block.start), Token: token, IP: block.ip, Status: 200, Path: "/sub"})
+	l.Write(&LogEntry{TS: base.Add(block.start + 10*time.Minute), Token: token, IP: block.ip, Status: 200, Path: "/sub"})
 }
 
 func riskLookup(blocks []riskTestBlock) func(string) string {
@@ -159,7 +159,7 @@ func TestTwoCityAlternationDoesNotTrigger(t *testing.T) {
 				if i%2 == 1 {
 					ip = "b"
 				}
-				l.Write(&LogEntry{TS: base.Add(time.Duration(i) * time.Minute), Token: "two-city", IP: ip})
+				l.Write(&LogEntry{TS: base.Add(time.Duration(i) * time.Minute), Token: "two-city", IP: ip, Status: 200, Path: "/sub"})
 			}
 
 			got := l.RiskyTokens(func(ip string) string { return lookup[ip] }, RiskRules{
@@ -205,7 +205,7 @@ func TestRiskIgnoresIneffectiveAndUnknownLocations(t *testing.T) {
 	writeRiskBlock(l, base, "token", riskTestBlock{"sz", lookup["sz"], 0})
 	writeRiskBlock(l, base, "token", riskTestBlock{"gz", lookup["gz"], 30 * time.Minute})
 	for i, ip := range []string{"hz", "nj", "cd", "unknown"} {
-		l.Write(&LogEntry{TS: base.Add(time.Duration(12+i*6) * time.Minute), Token: "token", IP: ip})
+		l.Write(&LogEntry{TS: base.Add(time.Duration(12+i*6) * time.Minute), Token: "token", IP: ip, Status: 200, Path: "/sub"})
 	}
 
 	got := l.RiskyTokens(func(ip string) string { return lookup[ip] }, RiskRules{
@@ -231,8 +231,8 @@ func TestRiskPerCityMinimumsStillApply(t *testing.T) {
 		{"d", "四川省 成都市", 60 * time.Minute},
 	}
 	for _, block := range blocks {
-		l.Write(&LogEntry{TS: base.Add(block.start), Token: "token", IP: block.ip})
-		l.Write(&LogEntry{TS: base.Add(block.start + 10*time.Minute - time.Nanosecond), Token: "token", IP: block.ip})
+		l.Write(&LogEntry{TS: base.Add(block.start), Token: "token", IP: block.ip, Status: 200, Path: "/sub"})
+		l.Write(&LogEntry{TS: base.Add(block.start + 10*time.Minute - time.Nanosecond), Token: "token", IP: block.ip, Status: 200, Path: "/sub"})
 	}
 	rules := RiskRules{
 		Window: 2*time.Hour + 30*time.Minute, MinCities: 5, MinProvinces: 3,
@@ -355,12 +355,15 @@ func TestRiskSettingsAndAPI(t *testing.T) {
 	}
 	post := func(body map[string]any, want int) {
 		t.Helper()
+		body["revision"] = settings()["revision"]
 		b, err := json.Marshal(body)
 		if err != nil {
 			t.Fatal(err)
 		}
 		w := httptest.NewRecorder()
-		ad.settingsPost(w, httptest.NewRequest("POST", "/", strings.NewReader(string(b))))
+		req := httptest.NewRequest("POST", "/", strings.NewReader(string(b)))
+		req.Header.Set("Content-Type", "application/json")
+		ad.settingsPost(w, req)
 		if w.Code != want {
 			t.Fatalf("settings status=%d, want=%d: %s", w.Code, want, w.Body.String())
 		}

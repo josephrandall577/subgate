@@ -2,3 +2,4 @@ data/
 subgate
 *.log
 .git/
+.DS_Store

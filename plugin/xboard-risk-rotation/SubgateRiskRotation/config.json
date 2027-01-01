@@ -1,0 +1,391 @@
+{
+    "name": "SubGate 风险 Token 自动轮换",
+    "code": "subgate_risk_rotation",
+    "version": "1.4.0",
+    "description": "轮询 SubGate 风险列表，对精确匹配的 XBoard 订阅 Token 执行可恢复的自动轮换，并在旧 Token 失效后确认 ack。默认仅记录，不会修改用户 Token。",
+    "author": "SubGate",
+    "type": "feature",
+    "require": {
+        "xboard": ">=1.0.0"
+    },
+    "config": {
+        "subgate_base_url": {
+            "type": "string",
+            "default": "",
+            "label": "SubGate 后台 Base URL",
+            "description": "包含隐藏后台路径，例如 http://127.0.0.1:18081/a1b2c3d4e5f60708，不要填写订阅网关地址或末尾 /。",
+            "placeholder": "http://127.0.0.1:18081/随机后台路径",
+            "required": true
+        },
+        "subgate_api_key": {
+            "type": "string",
+            "default": "",
+            "label": "SubGate API Key",
+            "description": "SubGate 后台“审计”页生成/轮换的机器接口 API Key。请只提供给 XBoard 服务端。",
+            "placeholder": "sg_...",
+            "required": true
+        },
+        "allow_insecure_http": {
+            "type": "boolean",
+            "default": false,
+            "label": "允许非回环地址使用明文 HTTP",
+            "description": "默认只允许 HTTPS；仅在本机回环地址或明确受信任的内网部署时开启。明文 HTTP 会暴露 API Key。"
+        },
+        "mode": {
+            "type": "select",
+            "default": "record_only",
+            "label": "运行模式",
+            "description": "先用仅记录模式核对任务和 Token 映射，再改为自动轮换并确认 ack。",
+            "options": [
+                {
+                    "label": "仅记录（不修改 Token，不发送 ack）",
+                    "value": "record_only"
+                },
+                {
+                    "label": "自动轮换并确认 ack",
+                    "value": "rotate_and_ack"
+                }
+            ],
+            "required": true
+        },
+        "paused": {
+            "type": "boolean",
+            "default": false,
+            "label": "暂停后台处理",
+            "description": "开启后连已完成轮换任务的 ack 重试也会暂停；恢复前请确认任务状态。"
+        },
+        "poll_minutes": {
+            "type": "number",
+            "default": 5,
+            "label": "风险列表轮询周期（分钟）",
+            "description": "只限制向 SubGate 查询新风险的频率；已有任务的 ack 和缓存失效重试仍按退避计划执行。",
+            "required": true
+        },
+        "max_tasks_per_run": {
+            "type": "number",
+            "default": 20,
+            "label": "单轮最多处理任务数",
+            "description": "限制每次调度恢复和轮换的任务数量（1-200），避免风险列表扩大时集中重置大量用户。",
+            "required": true
+        },
+        "user_cooldown_minutes": {
+            "type": "number",
+            "default": 60,
+            "label": "单用户轮换冷却（分钟）",
+            "description": "同一用户完成一次轮换后，在冷却期内不会再次自动轮换新的 Token；被暂缓的任务不会提前 ack。设为 0 可关闭。",
+            "required": true
+        },
+        "connect_timeout_seconds": {
+            "type": "number",
+            "default": 5,
+            "label": "连接超时（秒）",
+            "description": "连接 SubGate 的超时时间。",
+            "required": true
+        },
+        "request_timeout_seconds": {
+            "type": "number",
+            "default": 30,
+            "label": "请求超时（秒）",
+            "description": "读取 SubGate 风险列表或 ack 响应的总超时时间。",
+            "required": true
+        },
+        "retry_base_seconds": {
+            "type": "number",
+            "default": 30,
+            "label": "失败重试基数（秒）",
+            "description": "失败任务按 30、60、120……指数退避，并加入少量随机抖动。",
+            "required": true
+        },
+        "retry_max_seconds": {
+            "type": "number",
+            "default": 1800,
+            "label": "失败重试上限（秒）",
+            "description": "指数退避的最大等待时间。",
+            "required": true
+        },
+        "ack_batch_size": {
+            "type": "number",
+            "default": 100,
+            "label": "每批 ack 数量",
+            "description": "每次向 SubGate 确认的旧 Token 数量，最大 100。",
+            "required": true
+        },
+        "retention_days": {
+            "type": "number",
+            "default": 30,
+            "label": "终态任务保留天数",
+            "description": "自动清理超过保留期的 acked 与仅记录观察任务；未完成任务不会被清理。",
+            "required": true
+        },
+        "probe_subscription_url": {
+            "type": "boolean",
+            "default": false,
+            "label": "轮换后探测实际订阅入口",
+            "description": "启用后会用旧 Token 请求 XBoard 生成的订阅链接，确认返回“token is error”后才 ack。适用于订阅入口前还有 HTTP/CDN 缓存的部署；请确认服务器能访问该订阅域名。"
+        }
+    },
+    "admin_menus": [
+        {
+            "id": "status",
+            "title": "运行状态",
+            "label": "连接与轮询",
+            "description": "查看 SubGate 连接、最近轮询时间、错误和各阶段任务数量。",
+            "icon": "settings",
+            "path": "status"
+        },
+        {
+            "id": "tasks",
+            "title": "SubGate 风控任务",
+            "label": "Token 轮换",
+            "description": "查看风险 Token 是否已轮换、等待确认或异常阻止。",
+            "icon": "shield",
+            "path": "tasks"
+        }
+    ],
+    "admin_crud": {
+        "status": {
+            "title": "SubGate 自动轮换运行状态",
+            "description": "自动触发不依赖 cron：订阅请求会投递 Horizon 任务，打开本页也会补一次到期检查。若“最近错误”非空，请根据错误检查 Base URL、API Key、网络或 GeoIP。",
+            "id_field": "configured",
+            "api": {
+                "list": "/plugin/subgate-risk/crud/status",
+                "save": "/plugin/subgate-risk/crud/save",
+                "delete": "/plugin/subgate-risk/crud/delete"
+            },
+            "actions": {
+                "create": false,
+                "edit": false,
+                "delete": false
+            },
+            "columns": [
+                {
+                    "key": "configured",
+                    "title": "已配置",
+                    "type": "boolean",
+                    "width": 90
+                },
+                {
+                    "key": "mode",
+                    "title": "运行模式",
+                    "type": "tag",
+                    "width": 150,
+                    "options": [
+                        {"value": "record_only", "label": "仅记录", "variant": "outline"},
+                        {"value": "rotate_and_ack", "label": "自动轮换并 ack", "variant": "default"}
+                    ]
+                },
+                {
+                    "key": "paused",
+                    "title": "已暂停",
+                    "type": "boolean",
+                    "width": 90
+                },
+                {
+                    "key": "last_poll_at",
+                    "title": "最近轮询",
+                    "type": "datetime",
+                    "width": 170
+                },
+                {
+                    "key": "next_poll_at",
+                    "title": "下次轮询",
+                    "type": "datetime",
+                    "width": 170
+                },
+                {
+                    "key": "observed",
+                    "title": "仅记录",
+                    "type": "number",
+                    "width": 85
+                },
+                {
+                    "key": "pending",
+                    "title": "等待轮换",
+                    "type": "number",
+                    "width": 95
+                },
+                {
+                    "key": "rotated",
+                    "title": "已轮换待确认",
+                    "type": "number",
+                    "width": 120
+                },
+                {
+                    "key": "ready_to_ack",
+                    "title": "待 ack",
+                    "type": "number",
+                    "width": 90
+                },
+                {
+                    "key": "acked",
+                    "title": "已完成",
+                    "type": "number",
+                    "width": 90
+                },
+                {
+                    "key": "blocked",
+                    "title": "异常阻止",
+                    "type": "number",
+                    "width": 95
+                },
+                {
+                    "key": "other_instance_unfinished",
+                    "title": "旧地址未完成任务",
+                    "type": "number",
+                    "width": 140
+                },
+                {
+                    "key": "last_poll_error",
+                    "title": "最近错误",
+                    "type": "string",
+                    "width": 380
+                }
+            ],
+            "form": {}
+        },
+        "tasks": {
+            "title": "SubGate 风险 Token 轮换任务",
+            "description": "实时查看任务状态、轮换和 ack 时间。search 支持状态（如 acked、rotated、blocked）、用户 ID 或错误信息。",
+            "id_field": "id",
+            "api": {
+                "list": "/plugin/subgate-risk/crud/tasks",
+                "save": "/plugin/subgate-risk/crud/save",
+                "delete": "/plugin/subgate-risk/crud/delete"
+            },
+            "actions": {
+                "create": false,
+                "edit": false,
+                "delete": false
+            },
+            "columns": [
+                {
+                    "key": "id",
+                    "title": "任务 ID",
+                    "type": "number",
+                    "sortable": true,
+                    "width": 80
+                },
+                {
+                    "key": "user_id",
+                    "title": "用户 ID",
+                    "type": "number",
+                    "sortable": true,
+                    "searchable": true,
+                    "width": 90
+                },
+                {
+                    "key": "status",
+                    "title": "状态",
+                    "type": "tag",
+                    "sortable": true,
+                    "searchable": true,
+                    "width": 150,
+                    "options": [
+                        {"value": "observed", "label": "仅记录", "variant": "outline"},
+                        {"value": "pending", "label": "等待轮换", "variant": "outline"},
+                        {"value": "rotated", "label": "已轮换待确认", "variant": "secondary"},
+                        {"value": "ready_to_ack", "label": "待 ack", "variant": "secondary"},
+                        {"value": "acked", "label": "已完成", "variant": "default"},
+                        {"value": "blocked", "label": "异常阻止", "variant": "destructive"}
+                    ]
+                },
+                {
+                    "key": "rotation_note",
+                    "title": "轮换结果",
+                    "type": "tag",
+                    "searchable": true,
+                    "width": 130,
+                    "options": [
+                        {"value": "rotated", "label": "已生成新 Token", "variant": "default"},
+                        {"value": "already_absent", "label": "旧 Token 原已失效", "variant": "outline"}
+                    ]
+                },
+                {
+                    "key": "risk_effective_city_count",
+                    "title": "有效城市",
+                    "type": "number",
+                    "sortable": true,
+                    "width": 100
+                },
+                {
+                    "key": "risk_city_count",
+                    "title": "原始城市",
+                    "type": "number",
+                    "sortable": true,
+                    "width": 100
+                },
+                {
+                    "key": "risk_effective_province_count",
+                    "title": "有效省份",
+                    "type": "number",
+                    "sortable": true,
+                    "width": 100
+                },
+                {
+                    "key": "risk_province_count",
+                    "title": "原始省份",
+                    "type": "number",
+                    "sortable": true,
+                    "width": 100
+                },
+                {
+                    "key": "risk_changes",
+                    "title": "跨市切换(参考)",
+                    "type": "number",
+                    "sortable": true,
+                    "width": 130
+                },
+                {
+                    "key": "risk_province_changes",
+                    "title": "跨省切换(参考)",
+                    "type": "number",
+                    "sortable": true,
+                    "width": 130
+                },
+                {
+                    "key": "risk_reqs",
+                    "title": "请求数",
+                    "type": "number",
+                    "sortable": true,
+                    "width": 90
+                },
+                {
+                    "key": "rotated_at",
+                    "title": "轮换时间",
+                    "type": "datetime",
+                    "sortable": true,
+                    "width": 170
+                },
+                {
+                    "key": "acked_at",
+                    "title": "ack 时间",
+                    "type": "datetime",
+                    "sortable": true,
+                    "width": 170
+                },
+                {
+                    "key": "attempt_count",
+                    "title": "重试次数",
+                    "type": "number",
+                    "sortable": true,
+                    "width": 90
+                },
+                {
+                    "key": "next_attempt_at",
+                    "title": "下次重试",
+                    "type": "datetime",
+                    "sortable": true,
+                    "width": 170
+                },
+                {
+                    "key": "last_error",
+                    "title": "最近错误",
+                    "type": "string",
+                    "searchable": true,
+                    "width": 320
+                }
+            ],
+            "form": {}
+        }
+    }
+}

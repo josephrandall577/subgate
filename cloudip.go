@@ -8,12 +8,17 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const defaultASNTemplate = "https://raw.githubusercontent.com/ipverse/asn-ip/master/as/%d/%s"
+const (
+	defaultASNTemplate       = "https://raw.githubusercontent.com/ipverse/asn-ip/40ffa5748c259b53601693136b2c0c2edeab875e/as/%d/%s"
+	legacyDefaultASNTemplate = "https://raw.githubusercontent.com/ipverse/asn-ip/master/as/%d/%s"
+)
 
 // 云厂商 → ASN。数据源为 ipverse/asn-ip（每厂商统一格式，一个抓取器搞定）。
 var cloudProviders = []struct {
@@ -40,46 +45,147 @@ type providerData struct {
 	prefixes []netip.Prefix
 }
 
+type prefixNode struct {
+	child    [2]*prefixNode
+	provider string
+}
+
+type prefixRoots struct {
+	v4 *prefixNode
+	v6 *prefixNode
+}
+
 type CloudIPs struct {
-	mu   sync.RWMutex
-	path string
-	data map[string]*providerData
+	mu             sync.RWMutex
+	refreshMu      sync.Mutex
+	path           string
+	data           map[string]*providerData
+	roots          atomic.Pointer[prefixRoots]
+	refreshRunning atomic.Bool
+	loadErr        string
+	saveErr        atomic.Pointer[string]
 }
 
 func NewCloudIPs(path string) *CloudIPs {
 	c := &CloudIPs{path: path, data: map[string]*providerData{}}
 	if b, err := os.ReadFile(path); err == nil {
-		json.Unmarshal(b, &c.data)
+		if err := json.Unmarshal(b, &c.data); err != nil {
+			c.loadErr = err.Error()
+			c.data = map[string]*providerData{}
+			log.Printf("云IP缓存解析失败，忽略旧缓存: %v", err)
+		}
+	} else if !os.IsNotExist(err) {
+		c.loadErr = err.Error()
 	}
 	c.rebuild()
 	return c
 }
 
+func insertPrefix(root **prefixNode, p netip.Prefix, provider string) {
+	p = p.Masked()
+	a := p.Addr()
+	bits := p.Bits()
+	if a.Is4In6() {
+		if bits < 96 {
+			return // 无法等价表示为普通 IPv4 前缀的映射段不进入 v4 树。
+		}
+		a = a.Unmap()
+		bits -= 96
+	}
+	if !a.IsValid() {
+		return
+	}
+	var b []byte
+	if a.Is4() {
+		v := a.As4()
+		b = v[:]
+	} else {
+		v := a.As16()
+		b = v[:]
+	}
+	if root == nil {
+		return
+	}
+	if *root == nil {
+		*root = &prefixNode{}
+	}
+	n := *root
+	for i := 0; i < bits; i++ {
+		bit := (b[i/8] >> (7 - uint(i%8))) & 1
+		if n.child[bit] == nil {
+			n.child[bit] = &prefixNode{}
+		}
+		n = n.child[bit]
+	}
+	n.provider = provider
+}
+
+func lookupPrefix(root *prefixNode, a netip.Addr) string {
+	a = a.Unmap()
+	if root == nil || !a.IsValid() {
+		return ""
+	}
+	var b []byte
+	if a.Is4() {
+		v := a.As4()
+		b = v[:]
+	} else {
+		v := a.As16()
+		b = v[:]
+	}
+	n := root
+	found := ""
+	for i := 0; i < len(b)*8 && n != nil; i++ {
+		if n.provider != "" {
+			found = n.provider
+		}
+		bit := (b[i/8] >> (7 - uint(i%8))) & 1
+		n = n.child[bit]
+	}
+	if n != nil && n.provider != "" {
+		found = n.provider
+	}
+	return found
+}
+
 func (c *CloudIPs) rebuild() {
-	for _, d := range c.data {
+	roots := &prefixRoots{}
+	keys := make([]string, 0, len(c.data))
+	for k := range c.data {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		d := c.data[key]
 		d.prefixes = d.prefixes[:0]
 		for _, s := range d.CIDRs {
 			if p, err := netip.ParsePrefix(s); err == nil {
+				p = p.Masked()
 				d.prefixes = append(d.prefixes, p)
+				a := p.Addr()
+				if a.Is4() || (a.Is4In6() && p.Bits() >= 96) {
+					insertPrefix(&roots.v4, p, d.Name)
+				} else {
+					insertPrefix(&roots.v6, p, d.Name)
+				}
 			}
 		}
 	}
+	c.roots.Store(roots)
 }
 
 func (c *CloudIPs) Match(a netip.Addr) string {
 	if !a.IsValid() {
 		return ""
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	for _, d := range c.data {
-		for _, p := range d.prefixes {
-			if p.Contains(a) {
-				return d.Name
-			}
-		}
+	roots := c.roots.Load()
+	if roots == nil {
+		return ""
 	}
-	return ""
+	if a.Unmap().Is4() {
+		return lookupPrefix(roots.v4, a)
+	}
+	return lookupPrefix(roots.v6, a)
 }
 
 type CloudStatus struct {
@@ -88,14 +194,16 @@ type CloudStatus struct {
 	Count   int       `json:"count"`
 	Fetched time.Time `json:"fetched"`
 	Err     string    `json:"err,omitempty"`
+	Running bool      `json:"running"`
 }
 
 func (c *CloudIPs) Status() []CloudStatus {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	out := make([]CloudStatus, 0, len(cloudProviders))
+	running := c.refreshRunning.Load()
 	for _, pv := range cloudProviders {
-		st := CloudStatus{Key: pv.Key, Name: pv.Name}
+		st := CloudStatus{Key: pv.Key, Name: pv.Name, Running: running}
 		if d := c.data[pv.Key]; d != nil {
 			st.Count, st.Fetched, st.Err = len(d.CIDRs), d.Fetched, d.Err
 		}
@@ -103,6 +211,17 @@ func (c *CloudIPs) Status() []CloudStatus {
 	}
 	return out
 }
+
+func (c *CloudIPs) LoadError() string { return c.loadErr }
+
+func (c *CloudIPs) SaveError() string {
+	if e := c.saveErr.Load(); e != nil {
+		return *e
+	}
+	return ""
+}
+
+func (c *CloudIPs) RefreshRunning() bool { return c.refreshRunning.Load() }
 
 var cloudHTTP = &http.Client{Timeout: 30 * time.Second}
 
@@ -115,9 +234,16 @@ func fetchCIDRs(url string) ([]string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("http %d", resp.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	const maxCIDRBytes = int64(8 << 20)
+	if resp.ContentLength > maxCIDRBytes {
+		return nil, fmt.Errorf("响应超过 %d MB 安全上限", maxCIDRBytes>>20)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxCIDRBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(b)) > maxCIDRBytes {
+		return nil, fmt.Errorf("响应超过 %d MB 安全上限", maxCIDRBytes>>20)
 	}
 	var out []string
 	for _, line := range strings.Split(string(b), "\n") {
@@ -125,8 +251,8 @@ func fetchCIDRs(url string) ([]string, error) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if _, err := netip.ParsePrefix(line); err == nil {
-			out = append(out, line)
+		if p, err := netip.ParsePrefix(line); err == nil {
+			out = append(out, p.Masked().String())
 		}
 	}
 	return out, nil
@@ -134,6 +260,10 @@ func fetchCIDRs(url string) ([]string, error) {
 
 // Refresh 并发按厂商刷新。任一厂商抓取失败则保留该厂商旧数据，绝不用半份数据覆盖。
 func (c *CloudIPs) Refresh(tmpl string) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	c.refreshRunning.Store(true)
+	defer c.refreshRunning.Store(false)
 	if tmpl == "" {
 		tmpl = defaultASNTemplate
 	}
@@ -174,7 +304,6 @@ func (c *CloudIPs) Refresh(tmpl string) {
 	wg.Wait()
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	for i, pv := range cloudProviders {
 		r := results[i]
 		if r == nil {
@@ -192,18 +321,36 @@ func (c *CloudIPs) Refresh(tmpl string) {
 		c.data[pv.Key] = r
 	}
 	c.rebuild()
-	if b, err := json.MarshalIndent(c.data, "", " "); err == nil {
-		tmp := c.path + ".tmp"
-		if os.WriteFile(tmp, b, 0o600) == nil {
-			os.Rename(tmp, c.path)
-		}
+	err := writeJSONFile(c.path, c.data)
+	if err != nil {
+		msg := err.Error()
+		c.saveErr.Store(&msg)
+		log.Printf("云IP缓存写盘失败（运行态仍已更新）: %v", err)
+	} else {
+		c.saveErr.Store(nil)
 	}
+	c.mu.Unlock()
 	log.Printf("云厂商IP库刷新完成")
+}
+
+// StartRefresh 后台刷新；已有刷新时返回 false。
+func (c *CloudIPs) StartRefresh(tmpl string) bool {
+	if !c.refreshRunning.CompareAndSwap(false, true) {
+		return false
+	}
+	go func() {
+		// Refresh 会再次置 running；这里仅负责把 CAS 成功转换为后台任务。
+		c.Refresh(tmpl)
+	}()
+	return true
 }
 
 // AutoRefresh 启动时若缺数据或超过7天则刷新，此后每12小时检查一次。
 func (c *CloudIPs) AutoRefresh(s *Store) {
 	check := func() {
+		if c.RefreshRunning() {
+			return
+		}
 		need := false
 		c.mu.RLock()
 		for _, pv := range cloudProviders {
@@ -215,7 +362,7 @@ func (c *CloudIPs) AutoRefresh(s *Store) {
 		}
 		c.mu.RUnlock()
 		if need {
-			c.Refresh(s.Config().ASNURLTemplate)
+			c.StartRefresh(s.Config().ASNURLTemplate)
 		}
 	}
 	check()

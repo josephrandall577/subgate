@@ -231,7 +231,7 @@ func TestRiskyTokens(t *testing.T) {
 	}
 	now := time.Now()
 	add := func(minAgo int, tok, ip string) {
-		l.Write(&LogEntry{TS: now.Add(-time.Duration(minAgo) * time.Minute), IP: ip, Token: tok})
+		l.Write(&LogEntry{TS: now.Add(-time.Duration(minAgo) * time.Minute), IP: ip, Token: tok, Status: 200, Path: "/sub"})
 	}
 	lookup := func(ip string) string {
 		return map[string]string{
@@ -325,17 +325,19 @@ func TestRiskyAPIAuth(t *testing.T) {
 	if got := get("wrong-key"); got != 401 {
 		t.Fatalf("错误 Key 应401, got %d", got)
 	}
-	if store.APIKey() == "" {
-		t.Fatal("首次启动应自动生成 API Key")
+	key, _, err := store.RotateDefaultAPIKey()
+	if err != nil || key == "" {
+		t.Fatalf("应能生成 API Key: %v", err)
 	}
-	if got := get(store.APIKey()); got != 200 {
+	if got := get(key); got != 200 {
 		t.Fatalf("正确 Key 应200, got %d", got)
 	}
 
 	// ack：加入Token黑名单且幂等
 	ack := func(body string) (int, string) {
 		req, _ := http.NewRequest("POST", srv.URL+"/"+panel+"/api/risky/ack", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+store.APIKey())
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)

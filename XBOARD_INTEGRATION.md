@@ -31,7 +31,7 @@ SubGate 是订阅请求网关，记录访问来源并识别疑似共享的订阅
 | 配置 | 示例 / 说明 |
 |---|---|
 | SubGate Base URL | `http://127.0.0.1:18081/a1b2c3d4e5f60708`，包含隐藏后台路径，无末尾 `/` |
-| SubGate API Key | 运营方从 SubGate 后台“审计”页复制；不可提供给订阅客户端 |
+| SubGate API Key | 运营方从后台“审计”页生成/轮换时复制并立即配置；明文只显示一次，不可提供给订阅客户端 |
 | XBoard 目标版本 | 明确插件系统、用户模型、订阅校验与缓存实现 |
 | 订阅 Token 映射方式 | 确认日志中的 Token 与 XBoard 保存的订阅 Token 相同，未被代理改写 |
 | 自动轮换开关 | 推荐先以仅记录模式验证，再启用实际轮换 |
@@ -42,7 +42,7 @@ SubGate 是订阅请求网关，记录访问来源并识别疑似共享的订阅
 
 - Base URL 是 **后台地址**，不是订阅网关地址。SubGate 后台默认监听 `127.0.0.1:18081`。
 - 插件不在同一网络命名空间时，`127.0.0.1` 指向插件自身；容器或跨机部署须配置实际可达地址。
-- 跨公网访问使用 HTTPS 或安全隧道，不要明文传递 API Key。
+- 跨公网访问必须使用 HTTPS 或安全隧道，不要明文传递 API Key；插件默认只允许回环地址使用 HTTP，其他明文部署需显式开启 `allow_insecure_http`。
 - 隐藏路径错误可能导致静默断连，而不是返回可读的 404。不要把连接重置解读为“无风险”。
 
 ## 3. 当前风险判定规则
@@ -60,7 +60,7 @@ SubGate 是订阅请求网关，记录访问来源并识别疑似共享的订阅
 “有效城市”须同时满足最少请求数和最短跨度。同城不同 IP 合并统计，不要求请求连续，也不表示用户持续在线；未达到条件的偶发定位不参与城市和省份计数。
 
 - 境外、港澳台、无法定位到城市的来源不计入城市数和省份数。
-- 被拦截的订阅拉取请求也参与统计，只要日志提取到了 Token。
+- 只有已放行、上游返回 2xx 且路径符合规范订阅前缀的请求参与统计；被拦截、非订阅路径和上游失败请求不计入。
 - Token 黑名单中的 Token 排除在风险结果之外。
 - 省份按城市串推导并去掉“省/市/自治区”等后缀去重；`effective_city_count` 与 `effective_province_count` 是判定依据。
 - `changes`（相邻跨市切换次数）和 `province_changes`（相邻跨省切换次数）仅作复核参考，不参与判定；两个城市来回交替不会因切换次数变多而触发。
@@ -69,7 +69,7 @@ SubGate 是订阅请求网关，记录访问来源并识别疑似共享的订阅
 
 **插件不要硬编码 5 城或 3 省，也不要自行重新判定风险。** 服务端返回的 `tokens` 已按当前配置筛选。升级部署可能保留原有阈值，以响应中的 `min_cities`、`min_provinces` 为准。
 
-检测每次扫描现存访问日志实时计算。日志默认保留 5 天；窗口超出日志保留范围时，缺失日志无法参与计算。`geo_loaded=true` 仅表示至少一个定位库已加载，不代表定位完整或准确。
+检测每次基于现存访问日志计算。日志默认保留 5 天；窗口超出日志保留范围时，缺失日志无法参与计算。`geo_loaded=true` 仅表示至少一个定位库已加载；风控必须以 `risk_geo_ready=true` 为准，它表示大陆城市库已加载。旧服务端没有该字段时才回退读取 `geo_loaded`。
 
 ### Token 映射前提
 
@@ -114,7 +114,7 @@ GET <Base URL>/api/risky
 Authorization: Bearer <API_KEY>
 ```
 
-无请求体、无分页、无游标、无必填查询参数。每次返回当前窗口内的完整风险列表；**不是增量事件流**。
+无请求体。支持 `limit`（默认 200、最大 1000）和 `cursor` 分页；必须持续跟随响应中的 `next_cursor`，直到其为 `null`，不能只处理第一页。列表是当前窗口快照，**不是增量事件流**。
 
 ```bash
 export SUBGATE_BASE_URL='http://127.0.0.1:18081/a1b2c3d4e5f60708'
@@ -122,7 +122,7 @@ export SUBGATE_API_KEY='<由运营方提供>'
 
 curl --fail-with-body --connect-timeout 5 --max-time 30 \
   -H "Authorization: Bearer $SUBGATE_API_KEY" \
-  "$SUBGATE_BASE_URL/api/risky"
+  "$SUBGATE_BASE_URL/api/risky?limit=200"
 ```
 
 ### 响应：HTTP 200
@@ -135,7 +135,12 @@ curl --fail-with-body --connect-timeout 5 --max-time 30 \
   "min_city_reqs": 2,
   "min_city_span_min": 10,
   "geo_loaded": true,
+  "risk_geo_ready": true,
+  "geo_version": 1,
   "generated_at": "2025-01-15T12:00:00+08:00",
+  "total": 1,
+  "limit": 200,
+  "next_cursor": null,
   "tokens": [
     {
       "token": "b67c0722c6530ed44043a106e19868d1",
@@ -167,9 +172,14 @@ curl --fail-with-body --connect-timeout 5 --max-time 30 \
 | `min_provinces` | integer | 去重后的有效省份数阈值 |
 | `min_city_reqs` | integer | 每城最少请求数 |
 | `min_city_span_min` | integer | 每城首末次请求最短跨度，单位分钟 |
-| `geo_loaded` | boolean | 至少一个 GeoIP 库是否加载；为 false 时停止本轮新风险处理并告警 |
+| `geo_loaded` | boolean | 兼容字段：至少一个 GeoIP 库是否加载 |
+| `risk_geo_ready` | boolean | 大陆城市库是否就绪；为 false 时停止本轮新风险处理并告警 |
+| `geo_version` | integer | 当前进程内 GeoIP 成功替换计数 |
 | `generated_at` | string | 本次扫描时间，仅供参考，不可作为事件 ID 或游标 |
-| `tokens` | array | 风险 Token 列表；无结果时为 `[]`，不是 null |
+| `total` | integer | 当前风险 Token 总数 |
+| `limit` | integer | 本页大小 |
+| `next_cursor` | string/null | 下一页游标；null 表示末页 |
+| `tokens` | array | 本页风险 Token 列表；无结果时为 `[]`，不是 null |
 
 `tokens[]` 字段：
 
@@ -183,8 +193,8 @@ curl --fail-with-body --connect-timeout 5 --max-time 30 \
 | `province_changes` | integer | 有效城市请求按时间排序后的相邻跨省切换次数，仅供参考 |
 | `cities` / `provinces` | string[] | 原始大陆城市/省份，按时间顺序去重，最多 30 个 |
 | `effective_cities` / `effective_provinces` | string[] | 有效城市及覆盖到的省份，按时间顺序去重，最多 30 个 |
-| `ips` | integer | 窗口内该 Token 的不同 IP 总数，包含未计入城市判断的来源 |
-| `reqs` | integer | 窗口内该 Token 的全部请求数，包含被拦截请求 |
+| `ips` | integer | 参与风险判定的成功订阅请求中，该 Token 的不同 IP 总数 |
+| `reqs` | integer | 参与风险判定的成功订阅请求总数（被拦截、非订阅和失败请求不计入） |
 | `first_ts` / `last_ts` | string | 窗口内该 Token 的首末次请求时间 |
 
 排序：`effective_city_count` 降序、`effective_province_count` 降序，再按 Token 升序。城市/省份列表截断不影响总计数，**不要用数组长度替代计数字段**。
@@ -201,12 +211,17 @@ curl --fail-with-body --connect-timeout 5 --max-time 30 \
   "min_city_reqs": 2,
   "min_city_span_min": 10,
   "geo_loaded": true,
+  "risk_geo_ready": true,
+  "geo_version": 1,
   "generated_at": "2025-01-15T12:00:00+08:00",
+  "total": 1,
+  "limit": 200,
+  "next_cursor": null,
   "tokens": []
 }
 ```
 
-定位库未加载时响应仍可为 HTTP 200，但 `geo_loaded=false`、`tokens=[]`。此时表示无法检测，**不能宣告“没有风险”**。由运营方在 SubGate 后台更新定位库，插件使用此 API Key 不能调用后台库更新接口。
+定位库未就绪时响应仍可为 HTTP 200，但 `risk_geo_ready=false`、`tokens=[]`（旧服务端为 `geo_loaded=false`）。此时表示无法检测，**不能宣告“没有风险”**。由运营方在 SubGate 后台更新定位库，插件使用此 API Key 不能调用后台库更新接口。
 
 ## 6. 确认已处理的旧 Token（ack）
 
@@ -294,9 +309,9 @@ pending → rotated → ready_to_ack → acked
 取得实例级分布式锁，防止多个 worker 重叠轮询
 先恢复已有未完成任务，再查询新风险
 
-GET /api/risky
-失败或响应不合法：记录错误，停止接收本轮新任务
-geo_loaded=false：告警，停止接收本轮新任务
+分页 GET /api/risky?limit=200，跟随 next_cursor 直到 null
+失败、游标重复或响应不合法：记录错误，停止接收本轮新任务
+risk_geo_ready=false（旧服务端回退 geo_loaded=false）：告警，停止接收本轮新任务
 
 逐个处理返回的旧 Token：
     通过唯一键创建或读取持久化任务，取得任务锁
@@ -369,8 +384,8 @@ API 处理的错误通常为：
 
 交付前至少验证以下用例：
 
-- [ ] 可使用正确 Base URL 和 API Key 请求风险列表；错误 Key 返回 401。
-- [ ] 能区分正常 `tokens=[]` 与 `geo_loaded=false`；检测异常会告警。
+- [ ] 可使用正确 Base URL 和 API Key 请求风险列表；错误 Key、缺少作用域的 Key 返回 401；能跟随全部分页游标。
+- [ ] 能区分正常 `tokens=[]` 与 `risk_geo_ready=false`（兼容旧版 `geo_loaded=false`）；检测异常会告警。
 - [ ] 不自行用 `city_count`、`province_count`、有效计数或截断后的数组长度重新筛选；直接处理服务端已筛选的 `tokens`。
 - [ ] 返回旧 Token 能精确匹配测试用户；实际订阅入口上的旧链接最终失效、新链接有效。
 - [ ] 轮换不改变其他无关账户凭据，不误处理同名或多匹配用户。

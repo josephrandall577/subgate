@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
@@ -18,8 +20,12 @@ import (
 // 双库：GeoCN 提供中国大陆城市级精度（GeoLite2 对大陆 IPv4 基本只有国家级），GeoLite2 兜底境外。
 // 地址均可在设置页替换，任意 mmdb 均可（Lookup 自动识别三种字段结构）。
 const (
-	defaultGeoCNURL = "https://github.com/ljxi/GeoCN/releases/latest/download/GeoCN.mmdb"
-	defaultGeoDBURL = "https://github.com/P3TERX/GeoLite.mmdb/releases/latest/download/GeoLite2-City.mmdb"
+	defaultGeoCNURL       = "https://github.com/ljxi/GeoCN/releases/download/v26.4.19/GeoCN.mmdb"
+	defaultGeoDBURL       = "https://github.com/P3TERX/GeoLite.mmdb/releases/download/2026.12.31/GeoLite2-City.mmdb"
+	defaultGeoCNHash      = "9d81ae1a050ab53011821739654735c2f6dd49a91903ba2ceacc30af58df3682"
+	defaultGeoDBHash      = "7d31a83471076c7fa2c2bdd9304e6bb340fc748b79f749074a5ba16ff2587c31"
+	legacyDefaultGeoCNURL = "https://github.com/ljxi/GeoCN/releases/latest/download/GeoCN.mmdb"
+	legacyDefaultGeoDBURL = "https://github.com/P3TERX/GeoLite.mmdb/releases/latest/download/GeoLite2-City.mmdb"
 )
 
 type geoDB struct {
@@ -31,9 +37,11 @@ type geoDB struct {
 
 // GeoIP 城市级 IP 定位库，供风险 Token 检测与日志标注。
 type GeoIP struct {
-	cn   geoDB      // 中国大陆库，优先查询
-	city geoDB      // 全球库，兜底
-	mu   sync.Mutex // 序列化下载
+	cn             geoDB      // 中国大陆库，优先查询
+	city           geoDB      // 全球库，兜底
+	mu             sync.Mutex // 序列化下载
+	version        atomic.Uint64
+	refreshRunning atomic.Bool
 }
 
 func NewGeoIP(cnPath, cityPath string) *GeoIP {
@@ -171,18 +179,20 @@ func (g *GeoIP) LookupCNIP(ip string) string {
 var geoHTTP = &http.Client{Timeout: 10 * time.Minute}
 
 // Refresh 逐库下载→mmdb 校验→原子替换。任一失败保留该库旧数据。
-func (g *GeoIP) Refresh(cnURL, cityURL string) {
+func (g *GeoIP) Refresh(cnURL, cityURL, cnHash, cityHash string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.refreshOne(&g.cn, cnURL, defaultGeoCNURL)
-	g.refreshOne(&g.city, cityURL, defaultGeoDBURL)
+	g.refreshRunning.Store(true)
+	defer g.refreshRunning.Store(false)
+	g.refreshOne(&g.cn, cnURL, defaultGeoCNURL, cnHash, defaultGeoCNHash)
+	g.refreshOne(&g.city, cityURL, defaultGeoDBURL, cityHash, defaultGeoDBHash)
 }
 
-func (g *GeoIP) refreshOne(d *geoDB, url, def string) {
+func (g *GeoIP) refreshOne(d *geoDB, url, def, expectedHash, defHash string) {
 	if url == "" {
-		url = def
+		url, expectedHash = def, defHash
 	}
-	if err := download(d, url); err != nil {
+	if err := download(g, d, url, expectedHash); err != nil {
 		msg := err.Error()
 		d.err.Store(&msg)
 		log.Printf("GeoIP库更新失败(%s): %v（保留旧库）", d.name, err)
@@ -192,7 +202,7 @@ func (g *GeoIP) refreshOne(d *geoDB, url, def string) {
 	log.Printf("GeoIP库更新完成(%s)", d.name)
 }
 
-func download(d *geoDB, url string) error {
+func download(g *GeoIP, d *geoDB, url, expectedHash string) error {
 	resp, err := geoHTTP.Get(url)
 	if err != nil {
 		return err
@@ -206,13 +216,23 @@ func download(d *geoDB, url string) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(f, io.LimitReader(resp.Body, 512<<20))
+	const maxGeoDBBytes = int64(512 << 20)
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxGeoDBBytes+1))
+	if err == nil && n > maxGeoDBBytes {
+		err = fmt.Errorf("mmdb 超过 %d MB 安全上限", maxGeoDBBytes>>20)
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		os.Remove(tmp)
 		return err
+	}
+	gotHash := hex.EncodeToString(h.Sum(nil))
+	if expectedHash != "" && !strings.EqualFold(gotHash, expectedHash) {
+		os.Remove(tmp)
+		return fmt.Errorf("SHA-256 校验失败：期望 %s，实际 %s", expectedHash, gotHash)
 	}
 	rd, err := maxminddb.Open(tmp) // 先校验再替换
 	if err != nil {
@@ -227,22 +247,24 @@ func download(d *geoDB, url string) error {
 	if old := d.rd.Swap(rd); old != nil {
 		time.AfterFunc(time.Minute, func() { old.Close() }) // 宽限期后关旧 mmap；在途查询微秒级，1分钟绰绰有余
 	}
+	g.version.Add(1)
 	return nil
 }
 
 type GeoDBStatus struct {
-	Name   string    `json:"name"`
-	Loaded bool      `json:"loaded"`
-	Type   string    `json:"type,omitempty"` // mmdb 元数据中的库类型
-	Size   int64     `json:"size"`
-	MTime  time.Time `json:"mtime"`
-	Err    string    `json:"err,omitempty"`
+	Name    string    `json:"name"`
+	Loaded  bool      `json:"loaded"`
+	Type    string    `json:"type,omitempty"` // mmdb 元数据中的库类型
+	Size    int64     `json:"size"`
+	MTime   time.Time `json:"mtime"`
+	Err     string    `json:"err,omitempty"`
+	Running bool      `json:"running"`
 }
 
 func (g *GeoIP) Status() []GeoDBStatus {
 	out := make([]GeoDBStatus, 0, 2)
 	for _, d := range []*geoDB{&g.cn, &g.city} {
-		st := GeoDBStatus{Name: d.name}
+		st := GeoDBStatus{Name: d.name, Running: g.RefreshRunning()}
 		if rd := d.rd.Load(); rd != nil {
 			st.Loaded, st.Type = true, rd.Metadata.DatabaseType
 		}
@@ -261,6 +283,27 @@ func (g *GeoIP) Loaded() bool {
 	return g.cn.rd.Load() != nil || g.city.rd.Load() != nil
 }
 
+// RiskReady 表示大陆城市库已加载，风控至少具备城市级判定基础。
+// geo_loaded 仍保留“任一库已加载”的兼容语义，不能单独用于风控就绪判断。
+func (g *GeoIP) RiskReady() bool {
+	return g.cn.rd.Load() != nil
+}
+
+func (g *GeoIP) Version() uint64 { return g.version.Load() }
+
+func (g *GeoIP) RefreshRunning() bool { return g.refreshRunning.Load() }
+
+// StartRefresh 后台刷新两库；已有刷新时返回 false，避免重复下载。
+func (g *GeoIP) StartRefresh(cnURL, cityURL, cnHash, cityHash string) bool {
+	if !g.refreshRunning.CompareAndSwap(false, true) {
+		return false
+	}
+	go func() {
+		g.Refresh(cnURL, cityURL, cnHash, cityHash)
+	}()
+	return true
+}
+
 func stale(d *geoDB) bool {
 	fi, err := os.Stat(d.path)
 	return err != nil || d.rd.Load() == nil || time.Since(fi.ModTime()) > 7*24*time.Hour
@@ -269,15 +312,24 @@ func stale(d *geoDB) bool {
 // AutoRefresh 启动时缺库或超7天则下载，此后每12小时检查一次；只下载过期的库。
 func (g *GeoIP) AutoRefresh(s *Store) {
 	check := func() {
+		if g.RefreshRunning() {
+			return
+		}
 		cfg := s.Config()
 		g.mu.Lock()
-		if stale(&g.cn) {
-			g.refreshOne(&g.cn, cfg.GeoCNURL, defaultGeoCNURL)
+		defer g.mu.Unlock()
+		needCN, needCity := stale(&g.cn), stale(&g.city)
+		if !needCN && !needCity {
+			return
 		}
-		if stale(&g.city) {
-			g.refreshOne(&g.city, cfg.GeoDBURL, defaultGeoDBURL)
+		g.refreshRunning.Store(true)
+		defer g.refreshRunning.Store(false)
+		if needCN {
+			g.refreshOne(&g.cn, cfg.GeoCNURL, defaultGeoCNURL, cfg.GeoCNHash, defaultGeoCNHash)
 		}
-		g.mu.Unlock()
+		if needCity {
+			g.refreshOne(&g.city, cfg.GeoDBURL, defaultGeoDBURL, cfg.GeoDBHash, defaultGeoDBHash)
+		}
 	}
 	check()
 	for range time.Tick(12 * time.Hour) {

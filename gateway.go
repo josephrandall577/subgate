@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
+	pathpkg "path"
 	"regexp"
 	"strings"
 	"sync"
@@ -19,10 +20,12 @@ import (
 var builtinBadUA = []string{"curl", "wget", "python", "go-http-client", "java", "libcurl", "axios", "node-fetch", "scrapy", "aiohttp"}
 
 type ctxIPKey struct{}
+type ctxTrustedProxyKey struct{}
 
 type ipLimiter struct {
-	l    *rate.Limiter
-	seen time.Time
+	l             *rate.Limiter
+	seen          time.Time
+	perMin, burst float64
 }
 
 type Gateway struct {
@@ -47,21 +50,28 @@ func NewGateway(store *Store, logger *Logger, cloud *CloudIPs) *Gateway {
 			ip, _ := pr.In.Context().Value(ctxIPKey{}).(string)
 			pr.Out.Header.Set("X-Real-IP", ip)
 			pr.Out.Header.Set("X-Forwarded-For", ip)
-			if pr.Out.Header.Get("X-Forwarded-Proto") == "" {
-				proto := "http"
-				if pr.In.TLS != nil {
-					proto = "https"
-				}
-				pr.Out.Header.Set("X-Forwarded-Proto", proto)
+			proto := "http"
+			if pr.In.TLS != nil {
+				proto = "https"
 			}
+			// ReverseProxy.Rewrite 会先移除入站 X-Forwarded-Proto；只有直连来源属于受信代理时才恢复它。
+			trusted, _ := pr.In.Context().Value(ctxTrustedProxyKey{}).(bool)
+			if trusted {
+				if forwarded := lastForwardedProto(pr.In.Header.Get("X-Forwarded-Proto")); forwarded != "" {
+					proto = forwarded
+				}
+			}
+			pr.Out.Header.Set("X-Forwarded-Proto", proto)
 		},
 		Transport: &http.Transport{
-			Proxy:               http.ProxyFromEnvironment,
-			DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			ForceAttemptHTTP2:   true,
-			MaxIdleConns:        64,
-			IdleConnTimeout:     90 * time.Second, // 上游换IP后旧连接最多再活90s，新连接自动重新走DNS解析
-			TLSHandshakeTimeout: 10 * time.Second,
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   32,
+			IdleConnTimeout:       90 * time.Second, // 上游换IP后旧连接最多再活90s，新连接自动重新走DNS解析
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
 		},
 	}
 	go g.janitor()
@@ -109,30 +119,30 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if containsAddr(r.black, ip) {
-		g.block(ww, e, "IP黑名单")
+		g.block(ww, e, "IP黑名单", req)
 		return
 	}
 	if p := g.cloud.Match(ip); p != "" {
-		g.block(ww, e, "云厂商IP:"+p)
+		g.block(ww, e, "云厂商IP:"+p, req)
 		return
 	}
 	ua := strings.ToLower(e.UA)
 	if !matchAny(r.uaAllow, ua) { // UA白名单命中则跳过UA各层拦截
 		if ua == "" {
-			g.block(ww, e, "空UA")
+			g.block(ww, e, "空UA", req)
 			return
 		}
 		if matchAny(builtinBadUA, ua) {
-			g.block(ww, e, "内置UA规则")
+			g.block(ww, e, "内置UA规则", req)
 			return
 		}
 		if matchAny(r.uaBan, ua) {
-			g.block(ww, e, "UA黑名单")
+			g.block(ww, e, "UA黑名单", req)
 			return
 		}
 	}
-	if r.subPath != "" && !strings.HasPrefix(req.URL.Path, r.subPath) {
-		g.block(ww, e, "非订阅路径")
+	if r.subPath != "" && !subscriptionPathAllowed(req, r.subPath) {
+		g.block(ww, e, "非订阅路径", req)
 		return
 	}
 	if !g.allow(ip.String(), r.ratePerMin, r.rateBurst) {
@@ -144,53 +154,112 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 
 func (g *Gateway) forward(w *respWriter, req *http.Request, ip netip.Addr) {
-	if g.store.Rules().upstream == nil {
+	r := g.store.Rules()
+	if r.upstream == nil {
 		http.Error(w, "upstream not configured", http.StatusBadGateway)
 		return
 	}
-	req = req.WithContext(context.WithValue(req.Context(), ctxIPKey{}, ip.String()))
+	trusted := false
+	if ap, err := netip.ParseAddrPort(req.RemoteAddr); err == nil {
+		trusted = containsAddr(r.trusted, ap.Addr().Unmap())
+	}
+	ctx := context.WithValue(req.Context(), ctxIPKey{}, ip.String())
+	ctx = context.WithValue(ctx, ctxTrustedProxyKey{}, trusted)
+	req = req.WithContext(ctx)
 	g.proxy.ServeHTTP(w, req)
 	if w.hijacked && w.status == 0 {
 		w.status = 101 // WebSocket 升级
 	}
 }
 
-func (g *Gateway) block(w *respWriter, e *LogEntry, reason string) {
+func (g *Gateway) block(w *respWriter, e *LogEntry, reason string, req *http.Request) {
 	e.Block = reason
-	drop(w)
+	drop(w, req)
 }
 
-// drop 静默断连：不返回任何字节，防扫描探测。
-func drop(w http.ResponseWriter) {
+// drop 静默断连：HTTP/1 直接关闭连接；HTTP/2 等不支持 Hijack 的协议通过 ErrAbortHandler
+// 中止流，避免降级成 403 响应。两种情况都不向客户端写响应字节。
+func drop(w http.ResponseWriter, req *http.Request) {
 	if h, ok := w.(http.Hijacker); ok {
 		if c, _, err := h.Hijack(); err == nil {
 			c.Close()
 			return
 		}
 	}
-	w.WriteHeader(http.StatusForbidden)
+	panic(http.ErrAbortHandler)
 }
 
 func clientIP(req *http.Request, r *Rules) netip.Addr {
-	var addr netip.Addr
+	var remote netip.Addr
 	if ap, err := netip.ParseAddrPort(req.RemoteAddr); err == nil {
-		addr = ap.Addr().Unmap()
+		remote = ap.Addr().Unmap()
 	}
-	// 仅当直连来源属于受信代理（CDN/隧道，如本机 cloudflared）时才信任真实IP头
-	if r.header == "" || !containsAddr(r.trusted, addr) {
-		return addr
+	if r.header == "" || !remote.IsValid() || !containsAddr(r.trusted, remote) {
+		return remote
 	}
 	v := req.Header.Get(r.header)
 	if v == "" {
-		return addr
+		return remote
 	}
-	// 取最右值：多跳头（如 X-Forwarded-For）中最右是受信代理实际看到的一跳，最左可被客户端伪造；CF-Connecting-IP 单值不受影响
 	parts := strings.Split(v, ",")
+	if strings.EqualFold(r.header, "X-Forwarded-For") {
+		// 从右向左跳过受信代理；遇到非法条目则整条链不可信，退回直连地址。
+		for i := len(parts) - 1; i >= 0; i-- {
+			a, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
+			if err != nil {
+				return remote
+			}
+			a = a.Unmap()
+			if !containsAddr(r.trusted, a) || i == 0 {
+				return a
+			}
+		}
+		return remote
+	}
+	// 单值代理头（如 CF-Connecting-IP）；多值时取最右值，兼容代理追加行为。
 	last := strings.TrimSpace(parts[len(parts)-1])
 	if a, err := netip.ParseAddr(last); err == nil {
 		return a.Unmap()
 	}
-	return addr
+	return remote
+}
+
+func lastForwardedProto(v string) string {
+	parts := strings.Split(v, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		p := strings.ToLower(strings.TrimSpace(parts[i]))
+		if p == "http" || p == "https" {
+			return p
+		}
+	}
+	return ""
+}
+
+// subscriptionPathAllowed 先拒绝编码分隔符/反斜杠/重复斜杠，再做规范路径与路径段边界匹配。
+func subscriptionPathAllowed(req *http.Request, subPath string) bool {
+	if subPath == "" {
+		return true
+	}
+	escaped := strings.ToLower(req.URL.EscapedPath())
+	if strings.Contains(escaped, "%2f") || strings.Contains(escaped, "%5c") {
+		return false
+	}
+	raw := req.URL.Path
+	if raw == "" || strings.ContainsAny(raw, "\\") || strings.Contains(raw, "//") {
+		return false
+	}
+	clean := pathpkg.Clean(raw)
+	if clean != raw {
+		// 允许仅多一个结尾斜杠，例如 /sub/；其余点段、重复斜杠和非规范路径一律拒绝。
+		if !(strings.HasSuffix(raw, "/") && clean == strings.TrimSuffix(raw, "/")) {
+			return false
+		}
+		raw = clean
+	}
+	if subPath == "/" {
+		return raw == "/"
+	}
+	return raw == subPath || strings.HasPrefix(raw, subPath+"/")
 }
 
 func containsAddr(ps []netip.Prefix, a netip.Addr) bool {
@@ -220,8 +289,12 @@ func (g *Gateway) allow(ip string, perMin float64, burst int) bool {
 	defer g.mu.Unlock()
 	lm := g.lims[ip]
 	if lm == nil {
-		lm = &ipLimiter{l: rate.NewLimiter(rate.Limit(perMin/60), burst)}
+		lm = &ipLimiter{l: rate.NewLimiter(rate.Limit(perMin/60), burst), perMin: perMin, burst: float64(burst)}
 		g.lims[ip] = lm
+	} else if lm.perMin != perMin || lm.burst != float64(burst) {
+		lm.l.SetLimit(rate.Limit(perMin / 60))
+		lm.l.SetBurst(burst)
+		lm.perMin, lm.burst = perMin, float64(burst)
 	}
 	lm.seen = time.Now()
 	return lm.l.Allow()
@@ -252,9 +325,14 @@ type respWriter struct {
 }
 
 func (w *respWriter) WriteHeader(c int) {
-	if w.status == 0 {
-		w.status = c
+	if c >= 100 && c < 200 {
+		w.ResponseWriter.WriteHeader(c)
+		return
 	}
+	if w.status != 0 {
+		return
+	}
+	w.status = c
 	w.ResponseWriter.WriteHeader(c)
 }
 
@@ -268,6 +346,9 @@ func (w *respWriter) Write(b []byte) (int, error) {
 }
 
 func (w *respWriter) Flush() {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
