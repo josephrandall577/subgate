@@ -235,12 +235,22 @@ func forEachEntry(files []string, fn func(LogEntry)) {
 type QueryOpts struct {
 	Range, IP, Status, Token, UA, SubPrefix string
 	SubOnly, BlockOnly                      bool
-	Limit                                   int
+	Limit, Offset                           int
 }
 
-func (l *Logger) Query(o QueryOpts) []LogEntry {
+func reverseEntries(out []LogEntry) {
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+}
+
+// QueryPage 返回从最新记录开始的 offset 分页、匹配总数及是否还有更早记录。
+func (l *Logger) QueryPage(o QueryOpts) ([]LogEntry, int, bool) {
 	if o.Limit <= 0 || o.Limit > 5000 {
 		o.Limit = 500
+	}
+	if o.Offset < 0 {
+		o.Offset = 0
 	}
 	st := -1
 	if o.Status != "" {
@@ -257,26 +267,56 @@ func (l *Logger) Query(o QueryOpts) []LogEntry {
 			(!o.SubOnly || (o.SubPrefix != "" && logSubscriptionPathAllowed(e.Path, o.SubPrefix))) &&
 			(!o.BlockOnly || e.Block != "")
 	}
-	ring := make([]LogEntry, 0, o.Limit)
-	next := 0
-	forEachEntry(l.files(o.Range), func(e LogEntry) {
+	files := l.files(o.Range)
+	if o.Offset == 0 {
+		ring, next, total := make([]LogEntry, 0, o.Limit), 0, 0
+		forEachEntry(files, func(e LogEntry) {
+			if !keep(e) {
+				return
+			}
+			total++
+			if len(ring) < o.Limit {
+				ring = append(ring, e)
+			} else {
+				ring[next] = e
+				next = (next + 1) % o.Limit
+			}
+		})
+		out := ring
+		if len(ring) == o.Limit && next != 0 {
+			out = append(append([]LogEntry{}, ring[next:]...), ring[:next]...)
+		}
+		reverseEntries(out)
+		return out, total, total > len(out)
+	}
+	total := 0
+	forEachEntry(files, func(e LogEntry) {
+		if keep(e) {
+			total++
+		}
+	})
+	end := total - o.Offset
+	if end <= 0 {
+		return []LogEntry{}, total, false
+	}
+	start := max(0, end-o.Limit)
+	page := make([]LogEntry, 0, end-start)
+	index := 0
+	forEachEntry(files, func(e LogEntry) {
 		if !keep(e) {
 			return
 		}
-		if len(ring) < o.Limit {
-			ring = append(ring, e)
-		} else {
-			ring[next] = e
-			next = (next + 1) % o.Limit
+		if index >= start && index < end {
+			page = append(page, e)
 		}
+		index++
 	})
-	out := ring
-	if len(ring) == o.Limit && next != 0 {
-		out = append(append([]LogEntry{}, ring[next:]...), ring[:next]...)
-	}
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
-	}
+	reverseEntries(page)
+	return page, total, start > 0
+}
+
+func (l *Logger) Query(o QueryOpts) []LogEntry {
+	out, _, _ := l.QueryPage(o)
 	return out
 }
 

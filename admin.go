@@ -411,11 +411,20 @@ func (a *Admin) logsGet(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit := 0
 	fmt.Sscanf(q.Get("limit"), "%d", &limit)
-	entries := a.logger.Query(QueryOpts{Range: q.Get("range"), IP: strings.TrimSpace(q.Get("ip")), Status: strings.TrimSpace(q.Get("status")), Token: strings.TrimSpace(q.Get("token")), UA: strings.TrimSpace(q.Get("ua")), SubOnly: q.Get("subonly") == "1", BlockOnly: q.Get("block") == "1", SubPrefix: a.store.Config().SubPath, Limit: limit})
+	offset, err := queryInt(r, "cursor", 0, 0, 0)
+	if err != nil {
+		jsonErr(w, http.StatusBadRequest, "cursor 无效")
+		return
+	}
+	entries, total, hasMore := a.logger.QueryPage(QueryOpts{Range: q.Get("range"), IP: strings.TrimSpace(q.Get("ip")), Status: strings.TrimSpace(q.Get("status")), Token: strings.TrimSpace(q.Get("token")), UA: strings.TrimSpace(q.Get("ua")), SubOnly: q.Get("subonly") == "1", BlockOnly: q.Get("block") == "1", SubPrefix: a.store.Config().SubPath, Limit: limit, Offset: offset})
 	for i := range entries {
 		entries[i].City = a.geo.LookupIP(entries[i].IP)
 	}
-	jsonOK(w, map[string]any{"entries": entries})
+	var next any
+	if hasMore {
+		next = strconv.Itoa(offset + len(entries))
+	}
+	jsonOK(w, map[string]any{"entries": entries, "total": total, "next_cursor": next})
 }
 
 func (a *Admin) logsExport(w http.ResponseWriter, r *http.Request) {
